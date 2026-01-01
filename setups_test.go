@@ -386,7 +386,13 @@ func setupCRLFCheckout(t *testing.T, sbx *sandbox) {
 		}
 	}
 
-	sbx.git(t, "repo", "-c", "core.autocrlf=true", "reset", "-q", "--hard")
+	// The setting belongs to the repository, as it does on Windows, so the status
+	// that the parity check takes of the source reads its files as the checkout
+	// wrote them. Without it, git rehashes each file that the reset wrote in the
+	// same second as the index, and reports it modified, so the status would
+	// depend on the clock.
+	sbx.git(t, "repo", "config", "core.autocrlf", "true")
+	sbx.git(t, "repo", "reset", "-q", "--hard")
 }
 
 // setupIdent commits a file that "ident" expands on checkout. The source holds
