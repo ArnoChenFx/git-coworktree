@@ -182,15 +182,33 @@ type changeCase struct {
 
 func changeCases() []changeCase {
 	return []changeCase{
-		{name: "a file's mode", unrecorded: []string{"pure/a.txt"}, refreshRemoves: []string{"pure/a.txt"}, inTops: 5, edit: func(fix *seedFixture) {
-			chmod(fix.t, filepath.Join(fix.repo, "pure/a.txt"), 0o600)
-		}},
-		{name: "a file's size", unrecorded: []string{"pure/sub/b.txt"}, refreshRemoves: []string{"pure/sub/b.txt"}, inTops: 5, edit: func(fix *seedFixture) {
-			writeFile(fix.t, filepath.Join(fix.repo, "pure/sub/b.txt"), "longer than the blob\n")
-		}},
-		{name: "a file's extended attributes", unrecorded: []string{"pure/a.txt"}, refreshRemoves: []string{"pure/a.txt"}, inTops: 5, edit: func(fix *seedFixture) {
-			setxattr(fix.t, filepath.Join(fix.repo, "pure/a.txt"), "com.example.extra")
-		}},
+		{
+			name:           "a file's mode",
+			unrecorded:     []string{"pure/a.txt"},
+			refreshRemoves: []string{"pure/a.txt"},
+			inTops:         5,
+			edit: func(fix *seedFixture) {
+				chmod(fix.t, filepath.Join(fix.repo, "pure/a.txt"), 0o600)
+			},
+		},
+		{
+			name:           "a file's size",
+			unrecorded:     []string{"pure/sub/b.txt"},
+			refreshRemoves: []string{"pure/sub/b.txt"},
+			inTops:         5,
+			edit: func(fix *seedFixture) {
+				writeFile(fix.t, filepath.Join(fix.repo, "pure/sub/b.txt"), "longer than the blob\n")
+			},
+		},
+		{
+			name:           "a file's extended attributes",
+			unrecorded:     []string{"pure/a.txt"},
+			refreshRemoves: []string{"pure/a.txt"},
+			inTops:         5,
+			edit: func(fix *seedFixture) {
+				setxattr(fix.t, filepath.Join(fix.repo, "pure/a.txt"), "com.example.extra")
+			},
+		},
 		{name: "a file that the source lost", unrecorded: []string{"pure/a.txt"}, inTops: 5, edit: func(fix *seedFixture) {
 			err := os.Remove(filepath.Join(fix.repo, "pure/a.txt"))
 			if err != nil {
