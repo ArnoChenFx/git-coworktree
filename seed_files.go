@@ -258,12 +258,16 @@ func (r *cloneRun) cloneFile(srcDir, dstDir *os.File, file seedFile) (bool, erro
 	name := path.Base(file.path)
 	want := file.perm() &^ r.umask
 
-	src := openCheckoutFile(srcDir, name, file.size, want)
+	src := openCheckoutFile(srcDir, name, file.checkSize(), want)
 	if src == nil {
 		return false, nil
 	}
 
 	defer func() { _ = src.Close() }()
+
+	if file.crlfForm && !largerThan(src, file.size) {
+		return false, nil
+	}
 
 	err := r.clone(src, dstDir, name, file.perm())
 
@@ -278,5 +282,14 @@ func (r *cloneRun) cloneFile(srcDir, dstDir *os.File, file seedFile) (bool, erro
 		return false, nil
 	}
 
-	return keepClone(dstDir, name, file.size, want)
+	return keepClone(dstDir, name, file.checkSize(), want)
+}
+
+// largerThan reports whether the open file src is larger than size bytes. The CRLF
+// form of a blob with an LF is larger than the blob by one byte per LF, so a source
+// that isn't can't pass crlfFormOK, and it need not be cloned.
+func largerThan(src *os.File, size int64) bool {
+	info, err := src.Stat()
+
+	return err == nil && info.Size() > size
 }

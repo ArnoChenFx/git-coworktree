@@ -45,12 +45,14 @@ func isCheckoutFile(fileFD int, size int64, want os.FileMode) bool {
 }
 
 // removeMismatchedClones removes every file of files from the new worktree that
-// isn't the file git's checkout would create, with workers goroutines. It runs
-// before git's refresh records the clones, because the refresh takes a file as
-// up to date from its content and stat, and doesn't look at its extended
-// attributes, BSD flags or permission bits other than the exec bit. A directory
-// clone copies all of these from its source, and only the size, mode and flags
-// were checked before it was made.
+// isn't the file git's checkout would create, with workers goroutines, and returns
+// the paths it removed. It runs before git's refresh records the clones, because
+// the refresh takes a file as up to date from its content and stat, and doesn't
+// look at its extended attributes, BSD flags or permission bits other than the
+// exec bit. A directory clone copies all of these from its source, and only the
+// size, mode and flags were checked before it was made. A CRLF-form clone goes
+// whatever it holds, since the refresh takes an LF file for the blob, and checkout
+// writes the file instead.
 //
 // It checks every eligible file, and not only the clones that seeding kept: a
 // directory clone that failed its check and couldn't be removed leaves files
@@ -58,15 +60,19 @@ func isCheckoutFile(fileFD int, size int64, want os.FileMode) bool {
 //
 // An error means that a file that doesn't match may remain, so the caller must
 // not run the refresh.
-func (s *seeder) removeMismatchedClones(ctx context.Context, files []seedFile) error {
+func (s *seeder) removeMismatchedClones(ctx context.Context, files []seedFile) ([]string, error) {
 	dirs, err := newOpener(s.dst.dir)
 	if err != nil {
-		return fmt.Errorf("open the new worktree: %w", err)
+		return nil, fmt.Errorf("open the new worktree: %w", err)
 	}
 
 	defer dirs.close()
 
-	var stop stopper
+	var (
+		stop    stopper
+		mutex   sync.Mutex
+		removed []string
+	)
 
 	jobs := make(chan batch)
 
@@ -75,7 +81,14 @@ func (s *seeder) removeMismatchedClones(ctx context.Context, files []seedFile) e
 	for range s.workers {
 		pool.Go(func() {
 			for work := range jobs {
-				err := removeMismatchedBatch(dirs, work, s.umask)
+				gone, err := removeMismatchedBatch(dirs, work, s.umask)
+
+				mutex.Lock()
+
+				removed = append(removed, gone...)
+
+				mutex.Unlock()
+
 				if err != nil {
 					stop.stop(err)
 				}
@@ -95,27 +108,30 @@ func (s *seeder) removeMismatchedClones(ctx context.Context, files []seedFile) e
 	pool.Wait()
 
 	if ctx.Err() != nil {
-		return fmt.Errorf("seeding canceled: %w", context.Cause(ctx))
+		return removed, fmt.Errorf("seeding canceled: %w", context.Cause(ctx))
 	}
 
-	return stop.err
+	return removed, stop.err
 }
 
 // removeMismatchedBatch removes every file of one directory's batch that isn't
-// the file git's checkout would create. A file that is absent needs nothing.
-func removeMismatchedBatch(dirs dirOpener, work batch, umask os.FileMode) error {
+// the file git's checkout would create, and returns the paths it removed. A file
+// that is absent needs nothing.
+func removeMismatchedBatch(dirs dirOpener, work batch, umask os.FileMode) ([]string, error) {
 	dir, err := dirs.openDir(work.dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 
 	if err != nil {
-		return fmt.Errorf("open directory: %w", err)
+		return nil, fmt.Errorf("open directory: %w", err)
 	}
 
 	defer func() { _ = dir.Close() }()
 
 	dirFD := int(dir.Fd())
+
+	var removed []string
 
 	for _, file := range work.files {
 		name := path.Base(file.path)
@@ -126,7 +142,7 @@ func removeMismatchedBatch(dirs dirOpener, work batch, umask os.FileMode) error 
 		}
 
 		if openErr == nil {
-			matches := isCheckoutFile(fileFD, file.size, file.perm()&^umask)
+			matches := !file.crlfForm && isCheckoutFile(fileFD, file.size, file.perm()&^umask)
 			_ = unix.Close(fileFD)
 
 			if matches {
@@ -136,11 +152,13 @@ func removeMismatchedBatch(dirs dirOpener, work batch, umask os.FileMode) error 
 
 		err = unix.Unlinkat(dirFD, name, 0)
 		if err != nil && !errors.Is(err, unix.ENOENT) {
-			return fmt.Errorf("remove the clone of %s: %w", file.path, err)
+			return removed, fmt.Errorf("remove the clone of %s: %w", file.path, err)
 		}
+
+		removed = append(removed, file.path)
 	}
 
-	return nil
+	return removed, nil
 }
 
 // keepClone checks the clone that was just made, name in dir, and removes it

@@ -36,13 +36,11 @@ func (v *verifier) verifyFile(ctx context.Context, dir *os.File, target verifyTa
 		return none, false
 	}
 
-	// Checkout converted line endings: the working-tree bytes differ from the
-	// blob, so accept the file's current stats without hashing to the OID.
-	if target.skipHash {
-		return statDataOf(&first), true
-	}
-
-	if !v.hashesTo(ctx, fileFD, first.Size, target.oid) {
+	if target.crlfForm {
+		if !v.crlfFormOK(fdReader{ctx: ctx, fd: fileFD}, target.size, target.oid) {
+			return none, false
+		}
+	} else if !v.hashesTo(ctx, fileFD, first.Size, target.oid) {
 		return none, false
 	}
 
@@ -52,6 +50,17 @@ func (v *verifier) verifyFile(ctx context.Context, dir *os.File, target verifyTa
 	}
 
 	return statDataOf(&second), true
+}
+
+// removeEntry removes the file name of dir, a CRLF-form clone that failed. A file
+// that is absent is removed already.
+func removeEntry(dir *os.File, name string) error {
+	err := unix.Unlinkat(int(dir.Fd()), name, 0)
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		return fmt.Errorf("remove %s: %w", name, err)
+	}
+
+	return nil
 }
 
 // hashesTo reports whether the next size bytes of fileFD, with the header of a
