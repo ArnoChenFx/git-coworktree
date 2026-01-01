@@ -31,8 +31,8 @@ func statDataOfHandle(f *os.File) (statData, error) {
 
 // statDataOfFile returns the fields that Git for Windows records for a file.
 func statDataOfFile(info os.FileInfo) statData {
-	// Fallback when only FileInfo is available: ModTime for both. Prefer
-	// [statDataOfHandle] when a descriptor is open.
+	// Fallback when only FileInfo is available: ModTime for both ctime and mtime.
+	// Git for Windows uses creation time as ctime; prefer [statDataOfHandle].
 	mtime := info.ModTime()
 
 	return statData{

@@ -317,15 +317,17 @@ func CloneDir(_, _ *os.File, name string) error {
 }
 
 func wrapCloneErr(err error) error {
+	if isUnsupportedErrno(err) {
+		return fmt.Errorf("%w: %w", errUnsupported, err)
+	}
+
 	return err
 }
 
 func isUnsupportedErrno(err error) bool {
 	return errors.Is(err, windows.ERROR_NOT_SUPPORTED) ||
 		errors.Is(err, windows.ERROR_INVALID_FUNCTION) ||
-		errors.Is(err, windows.ERROR_INVALID_PARAMETER) ||
 		errors.Is(err, windows.ERROR_NOT_SAME_DEVICE) ||
-		errors.Is(err, windows.ERROR_INVALID_HANDLE) ||
 		errors.Is(err, windows.Errno(1)) ||
 		errors.Is(err, windows.Errno(50))
 }

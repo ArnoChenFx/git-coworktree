@@ -1,6 +1,6 @@
 # git-coworktree
 
-`git coworktree` is `git worktree` with copy-on-write checkouts on APFS, btrfs and XFS. Its `add` makes the new worktree share data blocks with an existing one, so another worktree of a large repository costs a fraction of the repository's size on disk. Every other subcommand is `git worktree` itself.
+`git coworktree` is `git worktree` with copy-on-write checkouts on APFS, btrfs, XFS, and ReFS / Dev Drive on Windows. Its `add` makes the new worktree share data blocks with an existing one, so another worktree of a large repository costs a fraction of the repository's size on disk. Every other subcommand is `git worktree` itself.
 
 ## Install
 
@@ -109,7 +109,7 @@ Don't create a worktree:
 ## How `add` saves disk
 
 1. Git creates the worktree without checking it out, locked as `initializing` so that `git worktree prune` leaves it alone.
-2. git-coworktree clones every tracked file that's unmodified in the source worktree into the new one. On APFS it clones a whole directory with one call when everything in it qualifies by size, mode and BSD flags, and single files elsewhere. On Linux it clones single files.
+2. git-coworktree clones every tracked file that's unmodified in the source worktree into the new one. On APFS it clones a whole directory with one call when everything in it qualifies by size, mode and BSD flags, and single files elsewhere. On Linux and on Windows volumes that support block cloning it clones single files.
 3. git-coworktree hashes each clone in parallel and records the ones that match the commit in the index that git wrote with `git read-tree`. Git's `git update-index --really-refresh` does this where the record can't be made; see [Recording the clones](#recording-the-clones).
 4. `git reset --hard`, the step `git worktree add` runs internally, writes whatever is missing or wrong.
 
@@ -117,7 +117,7 @@ The files, index, `ORIG_HEAD`, reflog and output all come from git. Cloning only
 
 The source is the worktree you run the command in. Outside a worktree, such as in a bare repository, it's a linked worktree at the same commit as the new one, or else the first one `git worktree list` shows.
 
-A clone is kept only if checkout would write exactly its bytes and metadata. Git writes the files it converts on checkout: anything with a `filter` (including Git LFS), `ident`, `working-tree-encoding`, or CRLF line endings. It also writes symlinks, submodules, assume-unchanged and skip-worktree entries, and files whose mode, extended attributes or BSD flags differ from what git would create.
+A clone is kept only if checkout would write exactly its bytes and metadata. When checkout converts line endings only because of `core.autocrlf=true` or `core.eol=crlf`, the source worktree already holds the bytes checkout would write, so those files can still be cloned and verification records working-tree stats without hashing to the blob OID. Git writes the files it converts on checkout: anything with a `filter` (including Git LFS), `ident`, or `working-tree-encoding`, and any file whose `.gitattributes` set `crlf` or `eol` in a way that changes bytes. It also writes symlinks, submodules, assume-unchanged and skip-worktree entries, and files whose mode, extended attributes or BSD flags differ from what git would create.
 
 `add` runs plain `git worktree add` when:
 
