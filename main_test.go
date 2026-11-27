@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -14,7 +18,40 @@ import (
 const binDirEnv = "GIT_COWORKTREE_TEST_BIN"
 
 func TestMain(m *testing.M) {
+	if os.Getenv(defaultSignalsEnv) != "" {
+		execWithDefaultSignals()
+	}
+
 	os.Exit(runTests(m))
+}
+
+// defaultSignalsEnv makes this test binary act as a launcher: it runs the
+// command in its arguments with every signal at its default action, however
+// this test process was started.
+const defaultSignalsEnv = "GIT_COWORKTREE_TEST_DEFAULT_SIGNALS"
+
+// execWithDefaultSignals replaces this process with os.Args[1:]. A process
+// inherits signals that its parent ignores, such as SIGINT in a job that a
+// non-interactive shell put in the background, and ignoring is not what the
+// tests of signal handling want. Catching a signal installs a handler, and
+// exec turns every caught signal back into its default action, so catching the
+// five that git cleans up on first undoes an inherited ignore. It exits if it
+// cannot exec.
+func execWithDefaultSignals() {
+	signal.Notify(make(chan os.Signal, 1),
+		syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGQUIT, syscall.SIGPIPE)
+
+	path, err := exec.LookPath(os.Args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, defaultSignalsEnv+"=") })
+
+	err = syscall.Exec(path, os.Args[1:], env) //nolint:gosec // The launcher runs what the test asked for.
+	fmt.Fprintln(os.Stderr, err)
+	os.Exit(1)
 }
 
 // runTests builds git-coworktree once. Prepended to PATH, the binary makes

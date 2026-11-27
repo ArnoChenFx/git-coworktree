@@ -1,0 +1,185 @@
+package main_test
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// capture records everything about a scenario's outcome that must match native
+// git: the repository's worktree list, refs and config, the admin directories of
+// all linked worktrees, and, when the scenario creates one, the new worktree's
+// files and metadata, index, HEAD, ORIG_HEAD and reflog. rewrite maps paths of
+// this sandbox to the ones the comparison uses.
+func capture(t *testing.T, sbx *sandbox, scen scenario, rewrite func(string) string) map[string]string {
+	t.Helper()
+
+	state := map[string]string{}
+	query := func(dir string, env []string, args ...string) string {
+		t.Helper()
+
+		got := execIn(t, sbx.path(dir), append(slices.Clone(sbx.env), env...), "git", args...)
+
+		return rewrite(fmt.Sprintf("exit %d\n%s%s", got.code, got.stdout, got.stderr))
+	}
+
+	state["repo: worktree list"] = query(scen.repo, nil, "worktree", "list", "--porcelain")
+	state["repo: refs"] = query(scen.repo, nil, "for-each-ref", "--format=%(refname) %(objectname) %(upstream)")
+	state["repo: config"] = query(scen.repo, nil, "config", "--local", "--list")
+	state["repo: status"] = query(scen.repo, nil, "status", "--porcelain")
+
+	common := strings.TrimSpace(sbx.git(t, scen.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+	state["repo: admin dirs"] = walk(t, filepath.Join(common, "worktrees"), rewrite, "index")
+
+	// A scenario that sets GIT_INDEX_FILE decides where git writes an index.
+	alt := sbx.path("alt-index")
+
+	_, err := os.Stat(alt)
+	if err == nil {
+		state["alt index"] = query(scen.repo, []string{"GIT_INDEX_FILE=" + alt}, "ls-files", "-s")
+	}
+
+	hookLog, err := os.ReadFile(sbx.path("hook.log"))
+	if err == nil {
+		state["hook log"] = rewrite(string(hookLog))
+	}
+
+	if scen.target == "" {
+		return state
+	}
+
+	info, err := os.Lstat(sbx.path(scen.target))
+	if err != nil {
+		state["worktree: exists"] = "no"
+
+		return state
+	}
+
+	// The path may be a symlink. Record that, and whether it still leads
+	// somewhere, then describe what it leads to.
+	state["worktree: exists"] = "yes, " + info.Mode().Type().String()
+
+	captureWorktree(t, sbx, scen, rewrite, state)
+
+	return state
+}
+
+// captureWorktree adds to state what the scenario's new worktree contains. The
+// path may be a symlink, so it records whether the path still leads somewhere,
+// then describes what it leads to.
+func captureWorktree(t *testing.T, sbx *sandbox, scen scenario, rewrite func(string) string, state map[string]string) {
+	t.Helper()
+
+	query := func(args ...string) string {
+		t.Helper()
+
+		got := execIn(t, sbx.path(scen.target), slices.Clone(sbx.env), "git", args...)
+
+		return rewrite(fmt.Sprintf("exit %d\n%s%s", got.code, got.stdout, got.stderr))
+	}
+
+	resolved, err := filepath.EvalSymlinks(sbx.path(scen.target))
+	if err != nil {
+		state["worktree: resolves"] = "no"
+
+		return
+	}
+
+	state["worktree: resolves"] = "yes"
+	state["worktree: files"] = walk(t, resolved, rewrite)
+	state["worktree: index"] = query("ls-files", "-s")
+	state["worktree: status"] = strings.TrimPrefix(query("status", "--porcelain"), "exit 0\n")
+	state["worktree: HEAD"] = query("rev-parse", "HEAD") + query("symbolic-ref", "-q", "HEAD")
+	state["worktree: ORIG_HEAD"] = query("rev-parse", "--verify", "-q", "ORIG_HEAD")
+	state["worktree: reflog"] = query("log", "-g", "--format=%H %gd %gs", "HEAD")
+	state["worktree: branch config"] = query("config", "--local", "--get-regexp", `^branch\.`)
+}
+
+// walk describes every entry below root, sorted by path: type and permission
+// bits, BSD flags, extended attributes, and the bytes of a file or the target of
+// a symlink. Names in skip are ignored. rewrite is applied to contents before
+// they are hashed, so absolute paths inside files compare equal.
+func walk(t *testing.T, root string, rewrite func(string) string, skip ...string) string {
+	t.Helper()
+
+	_, err := os.Lstat(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "(absent)"
+	}
+
+	var lines []string
+
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if path == root || slices.Contains(skip, entry.Name()) {
+			return nil
+		}
+
+		line, err := describe(root, path, rewrite)
+		if err != nil {
+			return err
+		}
+
+		lines = append(lines, line)
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+// describe returns one line for the entry at path: its path below root, type and
+// permission bits, BSD flags, extended attributes, and the bytes of a file or
+// the target of a symlink.
+func describe(root, path string, rewrite func(string) string) (string, error) {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return "", fmt.Errorf("relative path of %s: %w", path, err)
+	}
+
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("stat %s: %w", path, err)
+	}
+
+	attrs, err := xattrs(path)
+	if err != nil {
+		return "", err
+	}
+
+	line := fmt.Sprintf("%s\t%v\tflags=%s\txattrs=%s", rel, info.Mode(), bsdFlags(info), attrs)
+
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", fmt.Errorf("read link %s: %w", path, err)
+		}
+
+		return line + "\t-> " + rewrite(target), nil
+	case info.Mode().IsRegular():
+		content, err := os.ReadFile(path) //nolint:gosec // The tests read files under their own temp dir.
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", path, err)
+		}
+
+		sum := sha256.Sum256([]byte(rewrite(string(content))))
+
+		return fmt.Sprintf("%s\t%s %d", line, hex.EncodeToString(sum[:]), len(content)), nil
+	default:
+		return line, nil
+	}
+}
