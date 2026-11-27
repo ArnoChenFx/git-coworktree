@@ -362,7 +362,8 @@ func runAdd(runner git, args []string, umask os.FileMode) error {
 
 // create adds the worktree the way "git worktree add" does: git creates it
 // without a checkout, seeding clones what it can, and the same "git reset
-// --hard" that git runs itself writes the rest.
+// --hard" that git runs itself writes the rest. The ignored files that the
+// source's .worktreeinclude lists come last, before the hook.
 func (o *addOpts) create(runner git, umask os.FileMode) error {
 	toplevel := topLevel(runner)
 
@@ -412,6 +413,13 @@ func (o *addOpts) create(runner git, umask os.FileMode) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	// The signal handler is off by now, so a signal here leaves the worktree, as
+	// one during the hook does. The hook runs after the includes, so that it can
+	// use the ignored files.
+	if hasSource {
+		includeAfterAdd(newIncluder(src, runner.inWorktree(created.path), list))
 	}
 
 	// A failing hook sets the exit status but keeps the worktree, as in git

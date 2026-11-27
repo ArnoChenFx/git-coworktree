@@ -18,7 +18,6 @@ func TestPassthrough(t *testing.T) {
 		newScenario("remove", setupLinked, "remove", "../w"),
 		newScenario("repair", setupLinked, "repair"),
 		newScenario("add help", setupLinked, "add", "-h"),
-		newScenario("include", setupLinked, "include", "../w"),
 		newScenario("invalid subcommand", setupLinked, "frobnicate"),
 		newScenario("no arguments", setupLinked),
 	} {

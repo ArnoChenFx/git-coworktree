@@ -93,13 +93,13 @@ done
 
 ### Across filesystems
 
-One scenario puts the new worktree on a different filesystem from the source. It must behave exactly like native, without clones. The scenario reads `COWORKTREE_TEST_XDEV_DIR`, a directory on a filesystem other than the one holding `TMPDIR`, and skips when it's unset.
+Two tests need a directory on a filesystem other than the one holding `TMPDIR`, named by `COWORKTREE_TEST_XDEV_DIR`, and skip when it's unset. A parity scenario puts the new worktree there, where it must behave exactly like native, without clones. `TestIncludeAcrossFilesystems` checks that `add` copies the `.worktreeinclude` entries there and prints the one copy notice.
 
 On Linux, any other loop mount works:
 
 ```sh
 mkdir -p "$base/ext4/xdev"
-TMPDIR="$base/xfs/tmp" COWORKTREE_TEST_XDEV_DIR="$base/ext4/xdev" go test -race -run TestAddParity .
+TMPDIR="$base/xfs/tmp" COWORKTREE_TEST_XDEV_DIR="$base/ext4/xdev" go test -race -run 'TestAddParity|TestIncludeAcrossFilesystems' .
 ```
 
 On macOS, I use a small HFS+ disk image, because HFS+ has no clone support. `-nobrowse` keeps it out of Finder and Spotlight. The script's `trap` detaches and deletes the image when the test fails or I interrupt it.
@@ -122,7 +122,7 @@ trap 'exit 1' HUP INT TERM
 hdiutil create -size 64m -fs HFS+ -volname coworktree-hfs "$work/hfs.dmg" >/dev/null
 hdiutil attach -nobrowse -mountpoint "$mnt" "$work/hfs.dmg" >/dev/null
 
-COWORKTREE_TEST_XDEV_DIR="$mnt" go test -race -run TestAddParity .
+COWORKTREE_TEST_XDEV_DIR="$mnt" go test -race -run 'TestAddParity|TestIncludeAcrossFilesystems' .
 ```
 
 If a run is killed with `SIGKILL`, the trap doesn't run. Find the leftover with `mount | grep coworktree-hfs`, and detach it with `hdiutil detach <mountpoint> -force`.

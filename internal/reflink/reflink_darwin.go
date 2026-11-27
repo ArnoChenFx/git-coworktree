@@ -63,6 +63,43 @@ func CloneDir(srcParent, dstParent *os.File, name string) error {
 	return nil
 }
 
+// CloneTree clones the entry srcParent/srcName, a file, a directory tree or a
+// symlink, to dstParent/dstName with clonefileat(2). It fails with EEXIST when
+// the destination exists. Symlinks inside a tree are cloned as symlinks, and
+// so are the other special files that the tree holds, so nothing is skipped.
+//
+// The clone copies mode, xattrs, BSD flags and timestamps of every entry.
+func CloneTree(srcParent, dstParent *os.File, srcName, dstName string) (Report, error) {
+	err := checkName(srcName)
+	if err != nil {
+		return emptyReport(), err
+	}
+
+	err = checkName(dstName)
+	if err != nil {
+		return emptyReport(), err
+	}
+
+	err = withFDs(srcParent, dstParent, func(srcFD, dstFD int) error {
+		return unix.Clonefileat(srcFD, srcName, dstFD, dstName, cloneFlags)
+	})
+	if err != nil {
+		return emptyReport(), fmt.Errorf("reflink: clonefileat %q: %w", srcName, err)
+	}
+
+	return emptyReport(), nil
+}
+
+// renameExcl is a renameFunc that uses renameatx_np(2) with RENAME_EXCL.
+func renameExcl(dirFD int, oldName, newName string) error {
+	err := unix.RenameatxNp(dirFD, oldName, dirFD, newName, unix.RENAME_EXCL)
+	if err != nil {
+		return fmt.Errorf("renameatx_np: %w", err)
+	}
+
+	return nil
+}
+
 // isUnsupportedErrno matches what clonefile(2) returns on a volume without
 // clone support (ENOTSUP), across volumes (EXDEV), and for a source that
 // can't be cloned (EINVAL).

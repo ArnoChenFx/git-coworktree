@@ -26,6 +26,27 @@ git coworktree remove ../feature
 
 `add` takes the options of `git worktree add` and prints the same output.
 
+## `.worktreeinclude` and `include`
+
+A checkout leaves out ignored files such as `.env` or `node_modules/`. If the source worktree has a `.worktreeinclude` file at its root, `add` also places the ignored files it lists in the new worktree. It does so before the `post-checkout` hook runs, so a hook such as `npm ci` can use them. The file uses `.gitignore` syntax. An entry is placed only if it's both listed and ignored, so tracked files are never duplicated.
+
+```gitignore
+.env
+node_modules/
+config/local.json
+```
+
+- Nothing is overwritten. An entry whose destination already exists is skipped, with one `notice:` line naming it.
+- An entry is also skipped when the new worktree lacks a directory above it that either worktree's index tracks, such as a directory outside a sparse checkout's cone.
+- Entries that hold other worktrees are left out.
+- Each entry is cloned where the filesystem can clone, and copied where it can't, with one `notice:` line that says how many entries and bytes were copied. Without copy-on-write, a large `node_modules/` costs its full size. An entry keeps its permissions, modification times and extended attributes. A copy keeps extended attributes only where the volume stores them natively, such as APFS and HFS+. On FAT, exFAT and SMB volumes it leaves them out, rather than have macOS store them in `._*` files. On Linux, only `user.*` attributes are kept. An attribute that the destination volume can't hold, because it's too large or the volume is full, is left out.
+- An entry appears under its real name only once it's complete, so an interrupted run leaves no partial entry.
+- A failure prints one `warning:` line and keeps the new worktree.
+
+`add` applies `.worktreeinclude` only when it doesn't pass through to git.
+
+`git coworktree include <path>` applies the source's `.worktreeinclude` to a worktree that already exists, such as one made by plain `git worktree add`. It's the one subcommand that `git worktree` doesn't have. A second run places only the entries that are still missing, which also finishes an interrupted one.
+
 ## How `add` saves disk
 
 1. Git creates the worktree without checking it out, locked as `initializing` so that `git worktree prune` leaves it alone.
@@ -76,6 +97,7 @@ I didn't measure directory clones on the linux tree. Most of the extra time is `
 - On APFS, two tracked names that differ only in Unicode normalization share one file, and the one left on disk can differ from native.
 - On APFS, a clone keeps the source file's modification time, while a file that git writes gets the current time, so a new worktree can hold both.
 - If a tracked file in the source gains an extended attribute during `add`, its clone can carry it.
+- `include` isn't a `git worktree` subcommand. If git ever adds one, `git coworktree include` still runs this one.
 
 ## License
 

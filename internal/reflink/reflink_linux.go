@@ -76,6 +76,29 @@ func CloneDir(_, _ *os.File, name string) error {
 	return errUnsupported
 }
 
+// CloneTree writes the entry srcParent/srcName to dstParent/dstName, which
+// must not exist. Linux has no clone of a whole tree, so it walks the entry:
+// directories get the source's permission bits, regular files are cloned with
+// FICLONE, and symlinks are recreated with the same target, never followed.
+// Times are preserved, and so are the "user." extended attributes of regular
+// files and directories, as [CopyTree] describes. Sockets, FIFOs and devices
+// below the entry are skipped and reported. It never copies data: on a
+// filesystem without reflinks it fails with an error that [IsUnsupported]
+// recognizes, and the caller removes the partial tree.
+func CloneTree(srcParent, dstParent *os.File, srcName, dstName string) (Report, error) {
+	return walkTree(srcParent, dstParent, srcName, dstName, unix.IoctlFileClone)
+}
+
+// renameExcl is a renameFunc that uses renameat2(2) with RENAME_NOREPLACE.
+func renameExcl(dirFD int, oldName, newName string) error {
+	err := unix.Renameat2(dirFD, oldName, dirFD, newName, unix.RENAME_NOREPLACE)
+	if err != nil {
+		return fmt.Errorf("renameat2: %w", err)
+	}
+
+	return nil
+}
+
 // isUnsupportedErrno matches what FICLONE returns on a filesystem without
 // reflink support (EOPNOTSUPP, as on ext4 and tmpfs), on one that doesn't
 // implement the ioctl at all (ENOTTY), across mounts (EXDEV), and for

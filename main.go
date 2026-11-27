@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+
+	"go.dw1.io/git-coworktree/internal/reflink" //nolint:depguard // the module's own clone primitive; depguard's default list denies every non-stdlib import.
 )
 
 // The subcommands of "git worktree" that this program treats specially, and the
@@ -14,6 +16,7 @@ import (
 const (
 	cmdWorktree = "worktree"
 	subAdd      = "add"
+	subInclude  = "include"
 )
 
 func main() {
@@ -52,13 +55,18 @@ func run(args []string, umask os.FileMode) int {
 }
 
 // dispatch runs the subcommand named by args[0]. Every subcommand except "add"
-// is git's own.
-func dispatch(g git, args []string, umask os.FileMode) error {
-	if len(args) > 0 && args[0] == subAdd {
-		return runAdd(g, args[1:], umask)
+// and "include" is git's own.
+func dispatch(runner git, args []string, umask os.FileMode) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case subAdd:
+			return runAdd(runner, args[1:], umask)
+		case subInclude:
+			return runInclude(runner, args[1:], reflink.CloneTree)
+		}
 	}
 
-	return execWorktree(g, args)
+	return execWorktree(runner, args)
 }
 
 // execWorktree replaces this process with "git worktree <args>", so exit

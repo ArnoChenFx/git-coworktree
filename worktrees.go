@@ -18,6 +18,11 @@ type worktree struct {
 	prunable bool
 }
 
+// listWorktrees is listWorktreesIn for a command that nothing cancels.
+func listWorktrees(runner git) ([]worktree, error) {
+	return listWorktreesIn(context.Background(), runner)
+}
+
 // listWorktreesIn returns the registered worktrees, the main one first. ctx can
 // end the git command that lists them.
 func listWorktreesIn(ctx context.Context, runner git) ([]worktree, error) {
