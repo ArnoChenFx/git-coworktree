@@ -47,6 +47,26 @@ config/local.json
 
 `git coworktree include <path>` applies the source's `.worktreeinclude` to a worktree that already exists, such as one made by plain `git worktree add`. It's the one subcommand that `git worktree` doesn't have. A second run places only the entries that are still missing, which also finishes an interrupted one.
 
+## Coding agents
+
+The binary knows nothing about any agent. [`contrib/`](contrib/) has thin adapter scripts that map an agent's worktree hooks onto `git coworktree`.
+
+### `AGENTS.md`
+
+To have agents use it, add this to the repository's `AGENTS.md`:
+
+```markdown
+## Worktrees
+
+- Create worktrees with `git coworktree add` instead of `git worktree add`.
+  It takes the same options and prints the same output, and where the
+  filesystem supports it, the new worktree shares disk blocks with this one.
+- `git coworktree add` also places the ignored files that `.worktreeinclude`
+  lists, such as `.env`, in the new worktree. Don't copy them by hand.
+- For a worktree made another way, run `git coworktree include <path>` to
+  place them.
+```
+
 ## How `add` saves disk
 
 1. Git creates the worktree without checking it out, locked as `initializing` so that `git worktree prune` leaves it alone.

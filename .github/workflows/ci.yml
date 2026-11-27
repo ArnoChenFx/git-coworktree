@@ -104,10 +104,4 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck contrib scripts
-        run: |
-          # The glob matches nothing until the adapters land.
-          shopt -s nullglob
-          scripts=(contrib/*/*.sh)
-          if [ "${#scripts[@]}" -gt 0 ]; then
-            shellcheck "${scripts[@]}"
-          fi
+        run: shellcheck contrib/*/*.sh
