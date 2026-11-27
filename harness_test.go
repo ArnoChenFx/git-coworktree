@@ -222,15 +222,18 @@ func (sbx *sandbox) gitInput(t *testing.T, dir, stdin string, args ...string) st
 	return got.stdout
 }
 
-// write creates the file rel, with parent directories, and gives it perm.
+// write creates the file rel, with parent directories as git would create them,
+// and gives the file perm.
 func (sbx *sandbox) write(t *testing.T, rel, content string, perm os.FileMode) {
 	t.Helper()
 
-	err := os.MkdirAll(filepath.Dir(sbx.path(rel)), 0o750)
+	//nolint:gosec // The kernel applies the umask, as for the directories git creates.
+	err := os.MkdirAll(filepath.Dir(sbx.path(rel)), 0o777)
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	//nolint:gosec,nolintlint // rel names a file of the test's own sandbox; only some platforms flag it.
 	err = os.WriteFile(sbx.path(rel), []byte(content), 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +250,8 @@ func (sbx *sandbox) write(t *testing.T, rel, content string, perm os.FileMode) {
 func (sbx *sandbox) symlink(t *testing.T, rel, target string) {
 	t.Helper()
 
-	err := os.MkdirAll(filepath.Dir(sbx.path(rel)), 0o750)
+	//nolint:gosec // The kernel applies the umask, as for the directories git creates.
+	err := os.MkdirAll(filepath.Dir(sbx.path(rel)), 0o777)
 	if err != nil {
 		t.Fatal(err)
 	}

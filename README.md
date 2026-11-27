@@ -29,7 +29,7 @@ git coworktree remove ../feature
 ## How `add` saves disk
 
 1. Git creates the worktree without checking it out, locked as `initializing` so that `git worktree prune` leaves it alone.
-2. git-coworktree clones every tracked file that's unmodified in the source worktree into the new one.
+2. git-coworktree clones every tracked file that's unmodified in the source worktree into the new one. On APFS it clones a whole directory with one call when everything in it qualifies, and single files elsewhere. On Linux it clones single files.
 3. `git update-index --really-refresh` hashes each clone and accepts only those that match the commit.
 4. `git reset --hard`, the step `git worktree add` runs internally, writes whatever is missing or wrong.
 
@@ -50,14 +50,21 @@ It makes no clones when the filesystem can't clone, when the new worktree is on 
 
 ## The trade
 
-I measured a shell-and-Python prototype of this design, with a warm page cache, as medians of 3 to 5 runs:
+I measured a shell-and-Python prototype of this design, with a warm page cache, on an Apple M5 Pro. On next.js (35,488 tracked files) on APFS, as medians of 10 runs:
 
-| Repository and filesystem | `git worktree add` | `git coworktree add` | Disk used |
+| New worktree's commit | `git worktree add` | `git coworktree add` | Disk used |
 |---|---|---|---|
-| linux v6.12, APFS (Apple M5 Pro) | 11.68 s | 34.03 s (2.9×) | 1.77 GB → 54 MB |
-| linux v6.12, XFS (4 vCPUs) | 9.31 s | 33.32 s (3.6×) | 1.75 GB → 66 MB |
+| The source's commit | 3.24 s | 5.18 s (1.6×) | 298 MB → 42 MB (86% less) |
+| 200 commits earlier | 3.68 s | 6.05 s (1.6×) | 329 MB → 85 MB (74% less) |
 
-Most of the extra time is `git update-index --really-refresh`, which hashes every clone on one thread. The savings shrink as the new worktree's commit diverges from the source's, because only files that are the same in both get cloned.
+On the linux v6.12 tree, cloning file by file, as medians of 3 to 5 runs:
+
+| Filesystem | `git worktree add` | `git coworktree add` | Disk used |
+|---|---|---|---|
+| APFS | 11.68 s | 34.03 s (2.9×) | 1.77 GB → 54 MB |
+| XFS (4 vCPUs) | 9.31 s | 33.32 s (3.6×) | 1.75 GB → 66 MB |
+
+I didn't measure directory clones on the linux tree. Most of the extra time is `git update-index --really-refresh`, which hashes every clone on one thread. The savings shrink as the new worktree's commit diverges from the source's, because only files that are the same in both get cloned.
 
 ## Differences from `git worktree add`
 

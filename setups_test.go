@@ -413,6 +413,33 @@ func setupCasePairs(t *testing.T, sbx *sandbox) {
 	sbx.git(t, "repo", "reset", "-q", "--hard")
 }
 
+// setupDirs adds to setupBasic directories that a whole-directory clone would
+// spoil in different ways, beside plain ones that it may clone. After the commit
+// the source gets an untracked and an ignored file, an untracked symlink, a
+// directory with a BSD flag and one with an extended attribute. None of them
+// may reach the new worktree, and the directories keep git's mode there.
+func setupDirs(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	setupBasic(t, sbx)
+
+	for _, rel := range []string{
+		"pure/a.txt", "pure/sub/b.txt", "pure/sub/deep/c.txt", "untracked/t.txt", "linked/l.txt",
+		"flagged/f.txt", "attributed/x.txt", "mixed/own.txt", "mixed/clean/y.txt", "mixed/dirty/z.txt",
+	} {
+		sbx.write(t, "repo/"+rel, rel+"\n", perm644)
+	}
+
+	commitAll(t, sbx, "directories")
+
+	sbx.write(t, "repo/untracked/new.txt", "untracked\n", perm644)
+	sbx.write(t, "repo/untracked/ignored.log", "ignored\n", perm644)
+	sbx.write(t, "repo/mixed/dirty/untracked.txt", "untracked\n", perm644)
+	sbx.symlink(t, "repo/linked/link", "l.txt")
+	setNodump(t, sbx.path("repo/flagged"))
+	setXattr(t, sbx.path("repo/attributed"))
+}
+
 // withStaleStat returns a setup that runs setup and then clears the stat data
 // that the source's index holds for a.txt: git then can't tell from the file's
 // metadata that it is unchanged, and whatever asks whether it is modified has to

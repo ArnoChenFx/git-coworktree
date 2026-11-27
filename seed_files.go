@@ -68,7 +68,7 @@ type cloneRun struct {
 	// probed is set by the first clone that succeeds. Until then, an
 	// "unsupported" error means the file system can't clone at all; afterwards
 	// it's one file's problem, such as a btrfs file with NOCOW set.
-	probed atomic.Bool
+	probed *atomic.Bool
 
 	mu     sync.Mutex
 	cloned []string
@@ -78,7 +78,11 @@ type cloneRun struct {
 // that were cloned and kept, sorted. An error from the first clone that means
 // the file system can't clone wraps errNoClone. A per-file failure after that
 // isn't an error: the file is left for git.
-func (s *seeder) cloneFiles(ctx context.Context, files []seedFile) ([]string, error) {
+func (s *seeder) cloneFiles(ctx context.Context, files []seedFile, probed *atomic.Bool) ([]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+
 	// Every read of the source goes through its root, and every write to the
 	// new worktree through its own, so a symlink in either tree can't lead out
 	// of it.
@@ -106,7 +110,7 @@ func (s *seeder) cloneFiles(ctx context.Context, files []seedFile) ([]string, er
 	run := cloneRun{
 		clone: s.clone, umask: s.umask, srcRoot: srcRoot, dstRoot: dstRoot,
 		stopper: stopper{once: sync.Once{}, err: nil, stopped: atomic.Bool{}},
-		probed:  atomic.Bool{}, mu: sync.Mutex{}, cloned: nil,
+		probed:  probed, mu: sync.Mutex{}, cloned: nil,
 	}
 	jobs := make(chan batch)
 

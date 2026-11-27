@@ -178,6 +178,10 @@ func seedScenarios() []scenario {
 		addScenario("source metadata that differs from git's", setupMetadata, "../w").
 			sharing(bigFile, "meta/plain.txt", "private/inside.txt", "a.txt").notSharing("meta/group.txt"),
 		addScenario("source metadata at another commit", setupMetadata, "-d", "../w", "other"),
+		addScenario("directories that a whole clone would spoil", setupDirs, "../w").
+			sharing(bigFile, "pure/a.txt", "pure/sub/deep/c.txt", "untracked/t.txt", "linked/l.txt",
+				"mixed/clean/y.txt", "a.txt"),
+		addScenario("directories at another commit", setupDirs, "-d", "../w", "other"),
 		addScenario("assume-unchanged and skip-worktree entries", setupHidden, "../w").
 			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),
 		addScenario("text=auto", withAttributes("* text=auto", nil), "../w").sharing(bigFile, "a.txt", "bin/run.sh"),

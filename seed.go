@@ -10,6 +10,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+
+	"go.dw1.io/git-coworktree/internal/reflink" //nolint:depguard // the module's own clone primitive; depguard's default list denies every non-stdlib import.
 )
 
 // Seeding fills the new worktree with copy-on-write clones of files in the
@@ -74,20 +77,30 @@ func (f seedFile) perm() os.FileMode {
 // cloneFunc clones the open file src into dstDir as name.
 type cloneFunc func(src, dstDir *os.File, name string, perm os.FileMode) error
 
+// cloneDirFunc clones the directory name of srcParent to dstParent.
+type cloneDirFunc func(srcParent, dstParent *os.File, name string) error
+
 // seeder clones files from a source worktree into a new one.
 type seeder struct {
 	src source
 	// dst targets the new worktree: its dir is the worktree's root.
 	dst   git
 	umask os.FileMode
-	// clone and workers are fields so that tests can replace the primitive and
-	// make the order of clones deterministic.
-	clone   cloneFunc
-	workers int
+	// clone, cloneDir and workers are fields so that tests can replace the
+	// primitives and make the order of clones deterministic.
+	clone    cloneFunc
+	cloneDir cloneDirFunc
+	workers  int
+	// inTops is the number of clones that came with a directory clone in the
+	// last seed. Only tests read it.
+	inTops int
 }
 
 func newSeeder(src source, dst git, umask os.FileMode, clone cloneFunc) *seeder {
-	return &seeder{src: src, dst: dst, umask: umask, clone: clone, workers: seedWorkers}
+	return &seeder{
+		src: src, dst: dst, umask: umask,
+		clone: clone, cloneDir: reflink.CloneDir, workers: seedWorkers, inTops: 0,
+	}
 }
 
 // bestEffort seeds the worktree at commit oid. Seeding never fails the add: it
@@ -150,10 +163,24 @@ func (s *seeder) seed(ctx context.Context, oid string) ([]string, error) {
 	return s.cloneAndRecord(ctx, files)
 }
 
-// cloneAndRecord clones files and records the clones in the new worktree's
-// index.
+// cloneAndRecord clones files, whole directories first where it can, and
+// records the clones in the new worktree's index.
 func (s *seeder) cloneAndRecord(ctx context.Context, files []seedFile) ([]string, error) {
-	cloned, err := s.cloneFiles(ctx, files)
+	// The first clone that succeeds, whichever pass makes it, ends the probe.
+	var probed atomic.Bool
+
+	cloned, rest, err := s.cloneTops(ctx, files, &probed)
+	s.inTops = len(cloned)
+
+	if err == nil {
+		var more []string
+
+		more, err = s.cloneFiles(ctx, rest, &probed)
+		cloned = append(cloned, more...)
+
+		slices.Sort(cloned)
+	}
+
 	if errors.Is(err, errNoClone) {
 		err = nil
 	}

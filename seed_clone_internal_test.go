@@ -107,6 +107,12 @@ func (fix *seedFixture) put(rel, content string, perm os.FileMode) {
 		fix.t.Fatal(err)
 	}
 
+	// Directories get the mode git creates them with, so that the directory pass
+	// can clone them.
+	for dir := filepath.Dir(rel); dir != "."; dir = filepath.Dir(dir) {
+		chmod(fix.t, filepath.Join(fix.repo, dir), permDir&^fix.umask)
+	}
+
 	put(fix.t, filepath.Dir(path), filepath.Base(path), content, perm)
 }
 
@@ -161,9 +167,16 @@ func (fix *seedFixture) seeder() *seeder {
 func (fix *seedFixture) serial(calls *cloneCalls) *seeder {
 	s := fix.seeder()
 	s.clone = calls.clone
+	s.cloneDir = refuseDirClone
 	s.workers = 1
 
 	return s
+}
+
+// refuseDirClone fails like a file system without directory clones, so that a
+// test of the per-file pass sees every file in it.
+func refuseDirClone(_, _ *os.File, name string) error {
+	return fmt.Errorf("clone %s: %w", name, unix.EXDEV)
 }
 
 // uncloned returns the files that "git diff-files" reports for the new worktree
@@ -550,6 +563,7 @@ func TestSeedCanceled(t *testing.T) {
 	entered := make(chan struct{}, 100)
 	release := make(chan struct{}, 1)
 	seed := fix.seeder()
+	seed.cloneDir = refuseDirClone
 	seed.clone = func(src, dstDir *os.File, name string, perm os.FileMode) error {
 		calls.Add(1)
 
@@ -776,7 +790,7 @@ func openCases(want os.FileMode) []openCase {
 		{name: goodName, size: 6, want: want, ok: false},
 		{name: goodName, size: 5, want: 0o600, ok: false},
 		{name: "private", size: 5, want: want, ok: false},
-		{name: "link", size: 5, want: want, ok: false},
+		{name: fileLink, size: 5, want: want, ok: false},
 		{name: "dir", size: 5, want: want, ok: false},
 		{name: "fifo", size: 0, want: 0o600, ok: false},
 		{name: "missing", size: 5, want: want, ok: false},
@@ -794,7 +808,7 @@ func openDirFiles(t *testing.T, want os.FileMode) string {
 	put(t, dir, "big", "123456", want)
 	put(t, dir, "private", "12345", 0o600)
 
-	err := os.Symlink(goodName, filepath.Join(dir, "link"))
+	err := os.Symlink(goodName, filepath.Join(dir, fileLink))
 	if err != nil {
 		t.Fatal(err)
 	}

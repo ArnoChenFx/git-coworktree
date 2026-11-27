@@ -59,6 +59,7 @@ const (
 	pathF    = "f"
 	pathRun  = "run.sh"
 	pathPlus = "a/b"
+	pathAX   = "a/x"
 
 	valueSet = "set"
 
@@ -434,7 +435,7 @@ func TestGroupByDir(t *testing.T) {
 	files := []seedFile{
 		{path: "z.txt", size: 1, exec: false},
 		{path: "a/b/c", size: 2, exec: false},
-		{path: "a/x", size: 3, exec: false},
+		{path: pathAX, size: 3, exec: false},
 		{path: "a/b/d", size: 4, exec: false},
 	}
 	batches := groupByDir(files)
@@ -449,7 +450,7 @@ func TestGroupByDir(t *testing.T) {
 		got = append(got, work.dir+": "+strings.Join(names, ","))
 	}
 
-	want := []string{".: z.txt", "a: a/x", "a/b: a/b/c,a/b/d"}
+	want := []string{".: z.txt", "a: " + pathAX, "a/b: a/b/c,a/b/d"}
 	if !slices.Equal(got, want) {
 		t.Errorf("groupByDir = %q, want %q", got, want)
 	}
