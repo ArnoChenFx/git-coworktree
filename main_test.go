@@ -1,0 +1,84 @@
+package main_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+// binDirEnv names the variable that passes the directory holding the
+// git-coworktree binary under test from TestMain to the tests.
+const binDirEnv = "GIT_COWORKTREE_TEST_BIN"
+
+func TestMain(m *testing.M) {
+	os.Exit(runTests(m))
+}
+
+// runTests builds git-coworktree once. Prepended to PATH, the binary makes
+// "git coworktree" run the code under test.
+func runTests(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "git-coworktree-bin-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "create bin dir:", err)
+
+		return 1
+	}
+
+	//nolint:gosec // The arguments are constants and a directory this test created.
+	build := exec.CommandContext(context.Background(), "go", "build", "-o", filepath.Join(dir, "git-coworktree"), ".")
+	build.Stdout = os.Stdout
+	build.Stderr = os.Stderr
+
+	err = build.Run()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "build git-coworktree:", err)
+
+		return 1
+	}
+
+	err = os.Setenv(binDirEnv, dir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "set", binDirEnv+":", err)
+
+		return 1
+	}
+
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+
+	return code
+}
+
+// TestMainResolvesGitFromExecPath checks that $GIT_EXEC_PATH/git wins over
+// PATH, and that a GIT_EXEC_PATH without a git in it falls back to PATH.
+func TestMainResolvesGitFromExecPath(t *testing.T) {
+	t.Parallel()
+
+	fakeDir := t.TempDir()
+	fake := "#!/bin/sh\necho \"fake git: $*\"\nexit 7\n"
+
+	//nolint:gosec // The stand-in git must be executable.
+	err := os.WriteFile(filepath.Join(fakeDir, "git"), []byte(fake), 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env := baseEnv(t.TempDir())
+	bin := filepath.Join(os.Getenv(binDirEnv), "git-coworktree")
+
+	got := execIn(t, "", append(env, "GIT_EXEC_PATH="+fakeDir), bin, "list", "-v")
+	if got.code != 7 || got.stdout != "fake git: worktree list -v\n" {
+		t.Errorf("GIT_EXEC_PATH git not used: %+v", got)
+	}
+
+	dir := t.TempDir()
+	want := execIn(t, dir, env, "git", "worktree", "frobnicate")
+
+	got = execIn(t, dir, append(env, "GIT_EXEC_PATH="+t.TempDir()), bin, "frobnicate")
+	if got != want {
+		t.Errorf("fallback to git on PATH: got %+v, want native %+v", got, want)
+	}
+}
