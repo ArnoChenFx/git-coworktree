@@ -17,15 +17,25 @@ const (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	os.Exit(run(os.Args[1:], readUmask()))
+}
+
+// readUmask returns the process umask. The only way to read it is to set it,
+// which changes it for every thread until it is set back, so main reads it once
+// before this program starts any goroutine, and passes the value down.
+func readUmask() os.FileMode {
+	mask := syscall.Umask(0)
+	syscall.Umask(mask)
+
+	return os.FileMode(mask) //nolint:gosec // A umask has at most nine bits.
 }
 
 // run returns the process exit status. A successful passthrough never returns,
 // because it replaces the process.
-func run(args []string) int {
+func run(args []string, umask os.FileMode) int {
 	g, err := newGit(os.Getenv("GIT_EXEC_PATH"))
 	if err == nil {
-		err = dispatch(g, args)
+		err = dispatch(g, args, umask)
 	}
 
 	if err == nil {
@@ -43,9 +53,9 @@ func run(args []string) int {
 
 // dispatch runs the subcommand named by args[0]. Every subcommand except "add"
 // is git's own.
-func dispatch(g git, args []string) error {
+func dispatch(g git, args []string, umask os.FileMode) error {
 	if len(args) > 0 && args[0] == subAdd {
-		return runAdd(g, args[1:])
+		return runAdd(g, args[1:], umask)
 	}
 
 	return execWorktree(g, args)

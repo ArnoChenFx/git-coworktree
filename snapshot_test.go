@@ -16,8 +16,8 @@ import (
 // capture records everything about a scenario's outcome that must match native
 // git: the repository's worktree list, refs and config, the admin directories of
 // all linked worktrees, and, when the scenario creates one, the new worktree's
-// files and metadata, index, HEAD, ORIG_HEAD and reflog. rewrite maps paths of
-// this sandbox to the ones the comparison uses.
+// files and metadata, index with each entry's tag, HEAD, ORIG_HEAD and reflog.
+// rewrite maps paths of this sandbox to the ones the comparison uses.
 func capture(t *testing.T, sbx *sandbox, scen scenario, rewrite func(string) string) map[string]string {
 	t.Helper()
 
@@ -71,6 +71,41 @@ func capture(t *testing.T, sbx *sandbox, scen scenario, rewrite func(string) str
 	return state
 }
 
+// statusIn returns "git status --porcelain" in the new worktree dir, with the
+// configuration that decides how files are converted: the scenario's -c options
+// and its GIT_ATTR_* and GIT_CONFIG_* variables. A worktree that checkout wrote
+// under such a setting differs from its index under any other, and which files
+// git then calls modified depends on where a second boundary falls in its
+// racy-timestamp check. With the setting, status says whether the files are what
+// the checkout meant to write. The source repository isn't written by a
+// checkout, and a failing filter in the setting would make its status depend on
+// whether git hashes a file, so its status runs without.
+func (scen scenario) statusIn(t *testing.T, sbx *sandbox, dir string, rewrite func(string) string) string {
+	t.Helper()
+
+	var args, env []string
+
+	for i := 0; i+1 < len(scen.pre); i++ {
+		if scen.pre[i] == "-c" {
+			args = append(args, "-c", scen.pre[i+1])
+		}
+	}
+
+	env = slices.Clone(sbx.env)
+
+	if scen.env != nil {
+		for _, kv := range scen.env(sbx) {
+			if strings.HasPrefix(kv, "GIT_ATTR_") || strings.HasPrefix(kv, "GIT_CONFIG_") {
+				env = append(env, kv)
+			}
+		}
+	}
+
+	got := execIn(t, sbx.path(dir), env, "git", append(args, "status", "--porcelain")...)
+
+	return rewrite(fmt.Sprintf("exit %d\n%s%s", got.code, got.stdout, got.stderr))
+}
+
 // captureWorktree adds to state what the scenario's new worktree contains. The
 // path may be a symlink, so it records whether the path still leads somewhere,
 // then describes what it leads to.
@@ -95,7 +130,10 @@ func captureWorktree(t *testing.T, sbx *sandbox, scen scenario, rewrite func(str
 	state["worktree: resolves"] = "yes"
 	state["worktree: files"] = walk(t, resolved, rewrite)
 	state["worktree: index"] = query("ls-files", "-s")
-	state["worktree: status"] = strings.TrimPrefix(query("status", "--porcelain"), "exit 0\n")
+	// The tag is the entry's assume-unchanged and skip-worktree state, which
+	// "ls-files -s" doesn't show: core.ignoreStat marks the entries it writes.
+	state["worktree: index tags"] = query("ls-files", "-v")
+	state["worktree: status"] = strings.TrimPrefix(scen.statusIn(t, sbx, scen.target, rewrite), "exit 0\n")
 	state["worktree: HEAD"] = query("rev-parse", "HEAD") + query("symbolic-ref", "-q", "HEAD")
 	state["worktree: ORIG_HEAD"] = query("rev-parse", "--verify", "-q", "ORIG_HEAD")
 	state["worktree: reflog"] = query("log", "-g", "--format=%H %gd %gs", "HEAD")
@@ -176,9 +214,12 @@ func describe(root, path string, rewrite func(string) string) (string, error) {
 			return "", fmt.Errorf("read %s: %w", path, err)
 		}
 
-		sum := sha256.Sum256([]byte(rewrite(string(content))))
+		// The length is the rewritten one, because the sandboxes' paths can differ
+		// in length.
+		rewritten := rewrite(string(content))
+		sum := sha256.Sum256([]byte(rewritten))
 
-		return fmt.Sprintf("%s\t%s %d", line, hex.EncodeToString(sum[:]), len(content)), nil
+		return fmt.Sprintf("%s\t%s %d", line, hex.EncodeToString(sum[:]), len(rewritten)), nil
 	default:
 		return line, nil
 	}

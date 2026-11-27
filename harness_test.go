@@ -63,12 +63,20 @@ func resultOf(t *testing.T, err error, stdout, stderr *bytes.Buffer) result {
 func execIn(t *testing.T, dir string, env []string, name string, args ...string) result {
 	t.Helper()
 
+	return execInput(t, dir, env, "", name, args...)
+}
+
+// execInput is execIn with stdin as the standard input of the process.
+func execInput(t *testing.T, dir string, env []string, stdin, name string, args ...string) result {
+	t.Helper()
+
 	var stdout, stderr bytes.Buffer
 
 	//nolint:gosec // Tests choose the program and arguments.
 	cmd := exec.CommandContext(t.Context(), name, args...)
 	cmd.Dir = dir
 	cmd.Env = env
+	cmd.Stdin = strings.NewReader(stdin)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -110,6 +118,9 @@ const repoDir = "repo"
 type sandbox struct {
 	root string
 	env  []string
+	// xdev is a directory on another file system that "xdev" below the root
+	// links to, or empty.
+	xdev string
 }
 
 // newSandbox creates an empty sandbox under t.TempDir.
@@ -135,7 +146,56 @@ func newSandbox(t *testing.T, name string) *sandbox {
 		t.Fatal(err)
 	}
 
-	return &sandbox{root: root, env: baseEnv(filepath.Join(root, "home"))}
+	return &sandbox{root: root, env: baseEnv(filepath.Join(root, "home")), xdev: ""}
+}
+
+// xdevEnv names a directory on another file system than the temp directory, for
+// the scenario whose new worktree lives there. The scenario is skipped when it
+// is unset.
+const xdevEnv = "COWORKTREE_TEST_XDEV_DIR"
+
+// linkXdev makes "xdev" below the root a link to a new directory on the file
+// system that xdevEnv names. It skips the test if that is unset.
+func (sbx *sandbox) linkXdev(t *testing.T) {
+	t.Helper()
+
+	base := os.Getenv(xdevEnv)
+	if base == "" {
+		t.Skipf("%s is unset", xdevEnv)
+	}
+
+	//nolint:usetesting // The directory must be on the file system that xdevEnv names, not the temp dir's.
+	dir, err := os.MkdirTemp(base, "coworktree-")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	//nolint:gosec // The directory was created above, under the path the caller named.
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	// Git reports resolved paths.
+	sbx.xdev, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Symlink(sbx.xdev, sbx.path("xdev"))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rewriteTo returns a function that rewrites the paths of sbx to those of
+// native, the sandbox that the comparison reports.
+func (sbx *sandbox) rewriteTo(native *sandbox) func(string) string {
+	return func(text string) string {
+		text = strings.ReplaceAll(text, sbx.root, native.root)
+		if sbx.xdev != "" {
+			text = strings.ReplaceAll(text, sbx.xdev, native.xdev)
+		}
+
+		return text
+	}
 }
 
 // path joins rel onto the sandbox root.
@@ -147,7 +207,14 @@ func (sbx *sandbox) path(rel string) string {
 func (sbx *sandbox) git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 
-	got := execIn(t, sbx.path(dir), sbx.env, "git", args...)
+	return sbx.gitInput(t, dir, "", args...)
+}
+
+// gitInput is git with stdin as its standard input.
+func (sbx *sandbox) gitInput(t *testing.T, dir, stdin string, args ...string) string {
+	t.Helper()
+
+	got := execInput(t, sbx.path(dir), sbx.env, stdin, "git", args...)
 	if got.code != 0 {
 		t.Fatalf("git %s in %s: exit %d: %s", strings.Join(args, " "), dir, got.code, got.stderr)
 	}
@@ -222,12 +289,23 @@ type scenario struct {
 	target string
 	// cleanStatus requires "git status" in the new worktree to print nothing.
 	cleanStatus bool
+	// seedWarning expects exactly one extra warning line on stderr, from seeding
+	// that had to stop, and drops it before the comparison.
+	seedWarning bool
+	// shared and unshared are tracked files of the new worktree that must, and
+	// must not, share their blocks with the same file of the source; noSharing
+	// says that no file may. All three are checked only where the file system
+	// can clone. A scenario with none of them says nothing about cloning.
+	shared    []string
+	unshared  []string
+	noSharing bool
 }
 
 func newScenario(name string, setup func(t *testing.T, sbx *sandbox), args ...string) scenario {
 	return scenario{
 		name: name, setup: setup, pre: nil, args: args, cwd: repoDir, repo: repoDir,
-		env: nil, target: "", cleanStatus: false,
+		env: nil, target: "", cleanStatus: false, seedWarning: false,
+		shared: nil, unshared: nil, noSharing: false,
 	}
 }
 
@@ -236,6 +314,37 @@ func newScenario(name string, setup func(t *testing.T, sbx *sandbox), args ...st
 func (scen scenario) creating(target string) scenario {
 	scen.target = target
 	scen.cleanStatus = true
+
+	return scen
+}
+
+// warnsOfSeeding marks a scenario in which seeding stops with a warning, because
+// a command it runs in the source really fails. Git then fails the same way, so
+// the scenario's point is still that the outcomes match.
+func (scen scenario) warnsOfSeeding() scenario {
+	scen.seedWarning = true
+
+	return scen
+}
+
+// sharing marks files that the copy-on-write path must have cloned: they share
+// physical blocks with the source's.
+func (scen scenario) sharing(files ...string) scenario {
+	scen.shared = files
+
+	return scen
+}
+
+// notSharing marks files that must have been written by git, not cloned.
+func (scen scenario) notSharing(files ...string) scenario {
+	scen.unshared = files
+
+	return scen
+}
+
+// withoutSharing marks a scenario in which nothing may be cloned.
+func (scen scenario) withoutSharing() scenario {
+	scen.noSharing = true
 
 	return scen
 }
@@ -322,11 +431,15 @@ func compareRuns(t *testing.T, scen scenario, output bool, run func(*testing.T, 
 	native := run(t, scen, nativeBox, "worktree")
 	ours := run(t, scen, oursBox, "coworktree")
 
-	toNative := func(s string) string { return strings.ReplaceAll(s, oursBox.root, nativeBox.root) }
+	toNative := oursBox.rewriteTo(nativeBox)
 
 	if ours.code != native.code || ours.signal != native.signal {
 		t.Errorf("exit: native code %d signal %d, coworktree code %d signal %d",
 			native.code, native.signal, ours.code, ours.signal)
+	}
+
+	if scen.seedWarning {
+		ours.stderr = dropSeedWarning(t, ours.stderr)
 	}
 
 	if output {
@@ -338,6 +451,10 @@ func compareRuns(t *testing.T, scen scenario, output bool, run func(*testing.T, 
 		capture(t, nativeBox, scen, func(s string) string { return s }),
 		capture(t, oursBox, scen, toNative),
 		native.code == 0)
+
+	if native.code == 0 {
+		assertBlocks(t, scen, oursBox)
+	}
 }
 
 // compareStates reports every difference between the states of the two
@@ -363,6 +480,35 @@ func compareStates(t *testing.T, scen scenario, want, got map[string]string, suc
 			}
 		}
 	}
+}
+
+// seedWarningPrefix starts the line that seeding prints when it stops.
+const seedWarningPrefix = "warning: copy-on-write seeding stopped"
+
+// dropSeedWarning removes the one seeding warning from stderr, and fails the
+// test if there isn't exactly one.
+func dropSeedWarning(t *testing.T, stderr string) string {
+	t.Helper()
+
+	var kept []string
+
+	warnings := 0
+
+	for line := range strings.Lines(stderr) {
+		if strings.HasPrefix(line, seedWarningPrefix) {
+			warnings++
+
+			continue
+		}
+
+		kept = append(kept, line)
+	}
+
+	if warnings != 1 {
+		t.Errorf("coworktree printed %d seeding warnings, want 1:\n%s", warnings, stderr)
+	}
+
+	return strings.Join(kept, "")
 }
 
 func diff(t *testing.T, what, want, got string) {

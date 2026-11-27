@@ -73,3 +73,56 @@ To tear down:
 for fs in xfs btrfs ext4 tmpfs; do sudo umount "$base/$fs"; done
 rm -rf "$base"
 ```
+
+## Parity tests
+
+The root package's tests run each scenario through native `git worktree add` and through `git coworktree add` on identical repositories, and require the same result. They clone wherever `TMPDIR` is, so that filesystem decides what they exercise: APFS, XFS and btrfs clone, while ext4 and tmpfs take the "unsupported" path.
+
+```sh
+go test -race .
+```
+
+On Linux, I run them once per loop mount from [Linux: loop mounts](#linux-loop-mounts):
+
+```sh
+for fs in xfs btrfs ext4 tmpfs; do
+	mkdir -p "$base/$fs/tmp"
+	TMPDIR="$base/$fs/tmp" go test -race -count=1 .
+done
+```
+
+### Across filesystems
+
+One scenario puts the new worktree on a different filesystem from the source. It must behave exactly like native, without clones. The scenario reads `COWORKTREE_TEST_XDEV_DIR`, a directory on a filesystem other than the one holding `TMPDIR`, and skips when it's unset.
+
+On Linux, any other loop mount works:
+
+```sh
+mkdir -p "$base/ext4/xdev"
+TMPDIR="$base/xfs/tmp" COWORKTREE_TEST_XDEV_DIR="$base/ext4/xdev" go test -race -run TestAddParity .
+```
+
+On macOS, I use a small HFS+ disk image, because HFS+ has no clone support. `-nobrowse` keeps it out of Finder and Spotlight. The script's `trap` detaches and deletes the image when the test fails or I interrupt it.
+
+```sh
+#!/bin/sh
+set -eu
+
+work=$(mktemp -d)
+mnt=$work/mnt
+mkdir "$mnt"
+
+cleanup() {
+	hdiutil detach "$mnt" -force >/dev/null 2>&1 || true
+	rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+hdiutil create -size 64m -fs HFS+ -volname coworktree-hfs "$work/hfs.dmg" >/dev/null
+hdiutil attach -nobrowse -mountpoint "$mnt" "$work/hfs.dmg" >/dev/null
+
+COWORKTREE_TEST_XDEV_DIR="$mnt" go test -race -run TestAddParity .
+```
+
+If a run is killed with `SIGKILL`, the trap doesn't run. Find the leftover with `mount | grep coworktree-hfs`, and detach it with `hdiutil detach <mountpoint> -force`.

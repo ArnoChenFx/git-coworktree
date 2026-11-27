@@ -1,0 +1,535 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// Seeding fills the new worktree with copy-on-write clones of files in the
+// source worktree before git's own "reset --hard" runs. It only decides how many
+// files share blocks with the source. A file that is missing, differs or fails a
+// check gets written by git, so everything here fails closed: any error stops
+// seeding, and what is left is git's job.
+//
+// A clone is kept only if it provably holds the bytes a checkout would write:
+// the source file is unmodified, the commit has the same blob at the same path,
+// no conversion applies, and the sizes match. "git update-index --really-refresh"
+// then accepts the clone by hashing it, and git skips it on reset.
+
+// File modes of the entries that seeding clones, as "git ls-files -s" and
+// "git ls-tree" print them. Symlinks (120000) and gitlinks (160000) never are.
+const (
+	modeFile = "100644"
+	modeExec = "100755"
+)
+
+const (
+	// seedWorkers is the number of concurrent clone workers.
+	seedWorkers = 4
+
+	// The modes git gives the files (entry.c:86-88) and directories
+	// (entry.c:50) it creates, before the umask.
+	permFile os.FileMode = 0o666
+	permExec os.FileMode = 0o777
+	permDir  os.FileMode = 0o777
+
+	// checkAttrFields is the number of records that "git check-attr -z" prints
+	// per path and attribute: the path, the attribute and its value.
+	checkAttrFields = 3
+)
+
+var (
+	// errNoClone marks the error that makes seeding stop silently: the file
+	// system the first clone tried can't clone.
+	errNoClone = errors.New("the file system can't clone files")
+
+	errMalformed = errors.New("unexpected git output")
+)
+
+// seedFile is a file that the new commit has with the same mode and blob as the
+// source's index, and whose clone seeding may keep.
+type seedFile struct {
+	path string // slash-separated, relative to the worktree root
+	size int64  // size of the blob
+	exec bool
+}
+
+// perm returns the mode that git passes to open(2) when it creates the file; the
+// umask applies on top.
+func (f seedFile) perm() os.FileMode {
+	if f.exec {
+		return permExec
+	}
+
+	return permFile
+}
+
+// cloneFunc clones the open file src into dstDir as name.
+type cloneFunc func(src, dstDir *os.File, name string, perm os.FileMode) error
+
+// seeder clones files from a source worktree into a new one.
+type seeder struct {
+	src source
+	// dst targets the new worktree: its dir is the worktree's root.
+	dst   git
+	umask os.FileMode
+	// clone and workers are fields so that tests can replace the primitive and
+	// make the order of clones deterministic.
+	clone   cloneFunc
+	workers int
+}
+
+func newSeeder(src source, dst git, umask os.FileMode, clone cloneFunc) *seeder {
+	return &seeder{src: src, dst: dst, umask: umask, clone: clone, workers: seedWorkers}
+}
+
+// bestEffort seeds the worktree at commit oid. Seeding never fails the add: it
+// prints one warning if it had to stop, and git writes whatever is left. A
+// canceled ctx stops it without a warning, because the caller is about to
+// remove the worktree.
+func (s *seeder) bestEffort(ctx context.Context, oid string) {
+	_, err := s.seed(ctx, oid)
+	if err != nil && ctx.Err() == nil {
+		fmt.Fprintln(os.Stderr, seedWarning(err))
+	}
+}
+
+// seedWarning returns the one line that reports the error that stopped seeding.
+// Git's messages can span lines.
+func seedWarning(err error) string {
+	return "warning: copy-on-write seeding stopped; git writes the remaining files: " +
+		strings.Join(strings.Fields(err.Error()), " ")
+}
+
+// seed clones the files of the new worktree's commit oid that qualify, and
+// records them in the new worktree's index. It returns the paths of the clones,
+// sorted. An empty result with no error doesn't mean something went wrong:
+// seeding also ends silently where it can't apply.
+//
+// Canceling ctx stops seeding: git commands are signaled, and the workers take
+// no new file. seed returns only after the last worker has exited, with the
+// cause of the cancellation as its error.
+func (s *seeder) seed(ctx context.Context, oid string) ([]string, error) {
+	cfg, err := readSeedConfig(ctx, s.dst)
+	if err != nil {
+		return nil, err
+	}
+
+	// A sparse checkout would make "reset --hard" delete clones outside the
+	// patterns (unpack-trees.c:565-578). Where checkout converts to CRLF, a
+	// clone of the source's LF file would differ.
+	if cfg.sparse || !lfOutput(cfg.autocrlf, cfg.eol) {
+		return nil, nil
+	}
+
+	files, err := s.candidates(ctx, oid, cfg.ignoreCase)
+	if err != nil || len(files) == 0 {
+		return nil, err
+	}
+
+	// The index gives check-attr the commit's .gitattributes, and gives refresh
+	// entries to record the clones' stat data in. Without an index, reset would
+	// rewrite every file.
+	_, err = s.dst.query(ctx, "read-tree", oid)
+	if err != nil {
+		return nil, err
+	}
+
+	files, err = s.withoutConversion(ctx, files)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.cloneAndRecord(ctx, files)
+}
+
+// cloneAndRecord clones files and records the clones in the new worktree's
+// index.
+func (s *seeder) cloneAndRecord(ctx context.Context, files []seedFile) ([]string, error) {
+	cloned, err := s.cloneFiles(ctx, files)
+	if errors.Is(err, errNoClone) {
+		err = nil
+	}
+
+	if ctx.Err() != nil {
+		return cloned, fmt.Errorf("seeding canceled: %w", context.Cause(ctx))
+	}
+
+	if len(cloned) > 0 {
+		// With core.ignoreStat, checkout marks every entry it writes
+		// assume-unchanged (read-cache.c:194-195 in git 2.50.1), and a plain
+		// --refresh takes that mark off an entry that lacks it
+		// (read-cache.c:1431-1433). The entries here come from read-tree, so they
+		// lack it, and --really-refresh keeps the mark that checkout would have
+		// set. Otherwise it differs from --refresh only for entries that already
+		// have the mark, and in the bookkeeping for an entry that fails
+		// (read-cache.c:1358, 1396-1397, 1485, 1567-1573), none of which changes
+		// the index's entries.
+		//
+		// Flag order matters: --really-refresh applies the flags before it, and
+		// "--really-refresh -q" exits 1 for a file that needs an update
+		// (update-index.c:741-746, 944-962).
+		_, refreshErr := s.dst.query(ctx, "update-index", "-q", "--really-refresh")
+		err = errors.Join(err, refreshErr)
+	}
+
+	return cloned, err
+}
+
+// seedConfig holds the configuration that decides whether seeding applies.
+type seedConfig struct {
+	sparse     bool
+	ignoreCase bool
+	autocrlf   bool
+	eol        string
+}
+
+// readSeedConfig reads the configuration of the new worktree, which includes the
+// config.worktree that "git worktree add" copied.
+func readSeedConfig(ctx context.Context, dst git) (seedConfig, error) {
+	var cfg seedConfig
+
+	var err error
+
+	cfg.sparse, err = configBool(ctx, dst, "core.sparseCheckout")
+	if err != nil {
+		return cfg, err
+	}
+
+	cfg.ignoreCase, err = configBool(ctx, dst, "core.ignoreCase")
+	if err != nil {
+		return cfg, err
+	}
+
+	cfg.autocrlf, err = autocrlfIsTrue(ctx, dst)
+	if err != nil {
+		return cfg, err
+	}
+
+	cfg.eol, err = configValue(ctx, dst, "core.eol")
+
+	return cfg, err
+}
+
+// configBool returns the boolean value of key as git reads it, false if unset.
+func configBool(ctx context.Context, dst git, key string) (bool, error) {
+	out, err := dst.query(ctx, "config", "--type=bool", "--default", "false", "--get", key)
+	if err != nil {
+		return false, err
+	}
+
+	return strings.TrimSpace(string(out)) == "true", nil
+}
+
+// configValue returns the last value of key, or "" if it's unset.
+func configValue(ctx context.Context, dst git, key string) (string, error) {
+	out, err := dst.query(ctx, "config", "--default", "", "--get", key)
+
+	return strings.TrimSuffix(string(out), "\n"), err
+}
+
+// autocrlfIsTrue reports whether core.autocrlf is true. Its third value, "input",
+// isn't a boolean to git's config parser, so it can't go through configBool.
+func autocrlfIsTrue(ctx context.Context, dst git) (bool, error) {
+	raw, err := configValue(ctx, dst, "core.autocrlf")
+	if err != nil || strings.EqualFold(raw, "input") {
+		return false, err
+	}
+
+	return configBool(ctx, dst, "core.autocrlf")
+}
+
+// lfOutput reports whether a checkout writes LF line endings for every file that
+// has no "eol" attribute. core.autocrlf=true and core.eol=crlf make it write
+// CRLF; "input", "native" (LF on Unix), "lf" and the default don't
+// (convert.c:161-196, 1356-1362). Git compares the values without regard to
+// case.
+func lfOutput(autocrlf bool, eol string) bool {
+	return !autocrlf && !strings.EqualFold(eol, valueCRLF)
+}
+
+// candidates lists the source's clean regular files that the commit oid has
+// unchanged, and drops those that collide on a case-insensitive file system.
+func (s *seeder) candidates(ctx context.Context, oid string, ignoreCase bool) ([]seedFile, error) {
+	indexList, err := s.src.git.query(ctx, "ls-files", "-z", "-v", "-s", "-m")
+	if err != nil {
+		return nil, err
+	}
+
+	treeList, err := s.dst.query(ctx, "ls-tree", "-r", "-l", "-z", oid)
+	if err != nil {
+		return nil, err
+	}
+
+	return selectFiles(indexList, treeList, ignoreCase)
+}
+
+// indexEntry is a regular file of the source's index.
+type indexEntry struct {
+	mode string
+	oid  string
+}
+
+// parseIndexList returns the source files that are safe to clone, from the
+// output of "git ls-files -z -v -s -m". Each record is
+// "<tag> <mode> <oid> <stage>\t<path>". A path qualifies only if every one of its
+// records has tag H (cached, and not assume-unchanged), stage 0 and a regular
+// file mode. With -m, git prints a modified entry a second time, tagged C
+// (builtin/ls-files.c:433-455), which disqualifies it. Tags h and S mark
+// assume-unchanged and skip-worktree entries, whose files may not match the
+// index; M marks an unmerged entry.
+func parseIndexList(out []byte) (map[string]indexEntry, error) {
+	entries := map[string]indexEntry{}
+	excluded := map[string]bool{}
+
+	for rec := range splitNUL(out) {
+		meta, path, ok := bytes.Cut(rec, []byte{'\t'})
+
+		fields := strings.Fields(string(meta))
+		if !ok || len(fields) != 4 {
+			return nil, fmt.Errorf("%w: ls-files record %q", errMalformed, rec)
+		}
+
+		tag, mode, oid, stage := fields[0], fields[1], fields[2], fields[3]
+		name := string(path)
+
+		if tag != "H" || stage != "0" || mode != modeFile && mode != modeExec {
+			excluded[name] = true
+
+			continue
+		}
+
+		entries[name] = indexEntry{mode: mode, oid: oid}
+	}
+
+	for name := range excluded {
+		delete(entries, name)
+	}
+
+	return entries, nil
+}
+
+// treeEntry is an entry of a commit's tree.
+type treeEntry struct {
+	mode string
+	oid  string
+	size int64 // -1 for anything but a blob
+}
+
+// parseTree returns the entries of "git ls-tree -r -l -z". Each record is
+// "<mode> <type> <oid> <size>\t<path>", with "-" as the size of a gitlink.
+func parseTree(out []byte) (map[string]treeEntry, error) {
+	entries := map[string]treeEntry{}
+
+	for rec := range splitNUL(out) {
+		meta, path, ok := bytes.Cut(rec, []byte{'\t'})
+
+		fields := strings.Fields(string(meta))
+		if !ok || len(fields) != 4 {
+			return nil, fmt.Errorf("%w: ls-tree record %q", errMalformed, rec)
+		}
+
+		size := int64(-1)
+
+		if fields[3] != "-" {
+			var err error
+
+			size, err = strconv.ParseInt(fields[3], 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("%w: ls-tree record %q: %w", errMalformed, rec, err)
+			}
+		}
+
+		entries[string(path)] = treeEntry{mode: fields[0], oid: fields[2], size: size}
+	}
+
+	return entries, nil
+}
+
+// selectFiles returns, sorted by path, the files that are clean in the source's
+// listing and that the commit has with the same mode and blob.
+//
+// With ignoreCase, it drops every file that has a name in common with another
+// path of the commit that differs in case only, whether that is the file's own
+// name or the name of a directory above it (see caseCollisions). Those paths
+// share one file or directory on a case-insensitive file system, and what a
+// native checkout leaves there depends on the order it writes in. A clone
+// followed by reset can leave something else. Pairs that differ only in Unicode
+// normalization aren't caught.
+func selectFiles(indexList, treeList []byte, ignoreCase bool) ([]seedFile, error) {
+	entries, err := parseIndexList(indexList)
+	if err != nil {
+		return nil, err
+	}
+
+	tree, err := parseTree(treeList)
+	if err != nil {
+		return nil, err
+	}
+
+	var collide map[string]bool
+
+	if ignoreCase {
+		collide = caseCollisions(tree)
+	}
+
+	files := make([]seedFile, 0, len(entries))
+
+	for name, entry := range entries {
+		target, ok := tree[name]
+		if !ok || target.mode != entry.mode || target.oid != entry.oid {
+			continue
+		}
+
+		if ignoreCase && hasCollidingName(collide, name) {
+			continue
+		}
+
+		files = append(files, seedFile{path: name, size: target.size, exec: entry.mode == modeExec})
+	}
+
+	slices.SortFunc(files, func(a, b seedFile) int { return strings.Compare(a.path, b.path) })
+
+	return files, nil
+}
+
+// caseCollisions returns the lowercase forms of the names that the paths of tree
+// spell in more than one way. A name is a path or a directory above one: "Foo"
+// and "foo/bar" collide through the names "Foo" and "foo".
+func caseCollisions(tree map[string]treeEntry) map[string]bool {
+	spelling := make(map[string]string, len(tree))
+	collide := map[string]bool{}
+
+	// note records a spelling of a name, and reports whether it was noted before.
+	note := func(name string) bool {
+		folded := strings.ToLower(name)
+
+		seen, known := spelling[folded]
+
+		switch {
+		case !known:
+			spelling[folded] = name
+		case seen != name:
+			collide[folded] = true
+		}
+
+		return known && seen == name
+	}
+
+	for name := range tree {
+		// The directories above a name that was noted before were noted with it.
+		for dir := name; dir != "."; dir = path.Dir(dir) {
+			if note(dir) {
+				break
+			}
+		}
+	}
+
+	return collide
+}
+
+// hasCollidingName reports whether the file name, or a directory above it, is one
+// of the names that collide.
+func hasCollidingName(collide map[string]bool, name string) bool {
+	for dir := name; dir != "."; dir = path.Dir(dir) {
+		if collide[strings.ToLower(dir)] {
+			return true
+		}
+	}
+
+	return false
+}
+
+// The attributes that seeding reads, and the values that "git check-attr" prints
+// for an attribute that no .gitattributes line sets, or that one unsets.
+const (
+	attrFilter      = "filter"
+	attrIdent       = "ident"
+	attrEncoding    = "working-tree-encoding"
+	attrCRLF        = "crlf"
+	attrEOL         = "eol"
+	attrUnspecified = "unspecified"
+	attrUnset       = "unset"
+	valueLF         = "lf"
+	valueCRLF       = "crlf"
+)
+
+// conversionAttrs returns the attributes that can make a checkout write other bytes
+// than the blob's, apart from line-ending settings that lfOutput covers. "text"
+// is not among them: with eol unspecified or lf, core.autocrlf not true and
+// core.eol not crlf, every value of "text" writes the blob unchanged
+// (convert.c:161-196, 1319-1362).
+func conversionAttrs() []string {
+	return []string{attrFilter, attrIdent, attrEncoding, attrCRLF, attrEOL}
+}
+
+// withoutConversion drops the files whose attributes make a checkout convert
+// them. For the rest, checkout writes the blob's bytes unchanged, and the clean
+// conversion that refresh applies can only remove CRs. So "clean(file) == blob"
+// and "size(file) == size(blob)" imply "file == blob". Refresh establishes the
+// first, and the size checks on the source file and on the clone the second.
+func (s *seeder) withoutConversion(ctx context.Context, files []seedFile) ([]seedFile, error) {
+	var paths bytes.Buffer
+
+	for _, f := range files {
+		paths.WriteString(f.path)
+		paths.WriteByte(0)
+	}
+
+	// Without --cached, check-attr reads the attributes the way checkout does: from
+	// --attr-source, GIT_ATTR_SOURCE or attr.tree if one is set, else from the
+	// worktree, else from the index (attr.c:847-865, 1182-1223). The new worktree
+	// has no files yet, so for the last it falls back to the index that read-tree
+	// built. --cached would read the index only (attr.c:847-850).
+	args := append([]string{"check-attr", "-z", "--stdin"}, conversionAttrs()...)
+
+	out, err := s.dst.queryInput(ctx, &paths, args...)
+	if err != nil {
+		return nil, err
+	}
+
+	converted, err := convertedPaths(out)
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.DeleteFunc(files, func(f seedFile) bool { return converted[f.path] }), nil
+}
+
+// convertedPaths returns the paths that the output of "git check-attr -z"
+// attributes a conversion to. Each record triple is "<path> <attr> <value>".
+func convertedPaths(out []byte) (map[string]bool, error) {
+	recs := slices.Collect(splitNUL(out))
+	if len(recs)%checkAttrFields != 0 {
+		return nil, fmt.Errorf("%w: check-attr printed %d records", errMalformed, len(recs))
+	}
+
+	converted := map[string]bool{}
+
+	for triple := range slices.Chunk(recs, checkAttrFields) {
+		if converts(string(triple[1]), string(triple[2])) {
+			converted[string(triple[0])] = true
+		}
+	}
+
+	return converted, nil
+}
+
+// converts reports whether an attribute value may change a file on checkout:
+// anything but "unspecified", or "unset" for the attributes that "-attr" turns
+// off. For eol, the value "lf" is safe as well, because the output line ending
+// must be LF.
+func converts(attr, value string) bool {
+	if attr == attrEOL {
+		return value != attrUnspecified && value != valueLF
+	}
+
+	return value != attrUnspecified && value != attrUnset
+}

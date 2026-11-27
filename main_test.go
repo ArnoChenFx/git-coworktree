@@ -22,6 +22,12 @@ func TestMain(m *testing.M) {
 		execWithDefaultSignals()
 	}
 
+	// A helper process runs one test of this binary, which needs no
+	// git-coworktree binary.
+	if os.Getenv(seedHelperEnv) != "" {
+		os.Exit(m.Run())
+	}
+
 	os.Exit(runTests(m))
 }
 

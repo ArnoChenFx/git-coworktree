@@ -59,6 +59,19 @@ jobs:
           export COWORKTREE_TEST_REFLINK_DIRS="$MNT/xfs:$MNT/btrfs"
           export COWORKTREE_TEST_NOREFLINK_DIRS="$MNT/ext4:$MNT/tmpfs"
           go test -race -v -count=1 ./internal/reflink
+      - name: test seeding on each filesystem
+        # The parity tests clone where TMPDIR is, so each run exercises one
+        # filesystem. The cross-filesystem scenario puts its target on another.
+        run: |
+          MNT=$RUNNER_TEMP/reflink
+          for fs in xfs btrfs ext4 tmpfs; do
+            other=ext4
+            if [ "$fs" = ext4 ]; then other=tmpfs; fi
+            mkdir -p "$MNT/$fs/tmp" "$MNT/$other/xdev-$fs"
+            echo "::group::$fs"
+            TMPDIR="$MNT/$fs/tmp" COWORKTREE_TEST_XDEV_DIR="$MNT/$other/xdev-$fs" go test -race -count=1 .
+            echo "::endgroup::"
+          done
 
   lint:
     # Lint checks the change against its base, and only a pull request has one.

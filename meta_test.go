@@ -3,9 +3,11 @@
 package main_test
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"testing"
 
 	"golang.org/x/sys/unix" //nolint:depguard // x/sys is a declared dependency; the test reads extended attributes.
 )
@@ -59,4 +61,19 @@ func xattrValue(path, name string) ([]byte, error) {
 	}
 
 	return value[:size], nil
+}
+
+// setXattr gives path the extended attribute that setups use, and skips the test
+// where the file system has none.
+func setXattr(t *testing.T, path string) {
+	t.Helper()
+
+	err := unix.Setxattr(path, testXattr, []byte("v"), 0)
+	if errors.Is(err, unix.ENOTSUP) {
+		t.Skipf("this file system has no extended attributes: %v", err)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
 }

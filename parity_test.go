@@ -29,7 +29,7 @@ func TestAddParity(t *testing.T) {
 
 	groups := [][]scenario{
 		branchScenarios(), fileScenarios(), lockScenarios(), hookScenarios(),
-		errorScenarios(), placeScenarios(), sourceScenarios(), passthroughAddScenarios(),
+		errorScenarios(), placeScenarios(), sourceScenarios(), passthroughAddScenarios(), seedScenarios(),
 	}
 
 	for _, scen := range slices.Concat(groups...) {
@@ -42,13 +42,14 @@ func TestAddParity(t *testing.T) {
 
 func branchScenarios() []scenario {
 	return []scenario{
-		addScenario("implicit new branch", setupBasic, "../w"),
+		addScenario("implicit new branch", setupBasic, "../w").sharing(bigFile, "a.txt", "dir/b.txt", "bin/run.sh"),
 		addScenario("new branch", setupBasic, "-b", "feature", "../w"),
 		addScenario("new branch at another commit", setupBasic, "-b", "feature", "../w", "other"),
 		addScenario("reset an existing branch", setupBasic, "-B", "other", "../w"),
 		addScenario("check out an existing branch", setupBasic, "../w", "other"),
 		addScenario("detach", setupBasic, "--detach", "../w"),
-		addScenario("detach at another commit", setupBasic, "-d", "../w", "other"),
+		addScenario("detach at another commit", setupBasic, "-d", "../w", "other").
+			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),
 		addScenario("detach by revision", setupBasic, "../w", "other~1"),
 		addScenario("force a checked-out branch", setupBasic, "-f", "../w", "main"),
 		addScenario("force twice", setupBasic, "-ff", "../w"),
@@ -67,7 +68,8 @@ func branchScenarios() []scenario {
 func fileScenarios() []scenario {
 	return []scenario{
 		addScenario("files, modes and types differ at another commit", setupBasic, "-d", "../w", "other"),
-		addScenario("dirty source", setupDirty, "../w"),
+		addScenario("dirty source", setupDirty, "../w").
+			sharing(bigFile, "bin/run.sh", "café/ünï.txt").notSharing("a.txt", "dir/b.txt"),
 		addScenario("dirty source at another commit", setupDirty, "../w", "other"),
 	}
 }
@@ -118,10 +120,15 @@ func errorScenarios() []scenario {
 		addScenario("conflicting -b and -d", setupBasic, "-b", "x", "--detach", "../w"),
 		addScenario("no path", setupBasic, "-b", "x"),
 		addScenario("too many arguments", setupBasic, "../w", "main", "extra"),
-		addScenario("failing checkout removes the worktree", setupBadFilter, "../w").withPre(badFilter()...),
-		addScenario("failing checkout keeps the branch", setupBadFilter, "-b", "kept", "../w").withPre(badFilter()...),
-		addScenario("failing checkout through a symlinked path", setupSymlinkTarget, "../lnk").
-			creating("lnk").withPre(badFilter()...),
+		// Seeding stops with a warning in these: the filter is required and has no
+		// clean command, and a.txt's stat data are stale, so "git ls-files -m" has to
+		// hash a.txt through the filter in the source and fails.
+		addScenario("failing checkout removes the worktree", withStaleStat(setupBadFilter), "../w").
+			withPre(badFilter()...).warnsOfSeeding(),
+		addScenario("failing checkout keeps the branch", withStaleStat(setupBadFilter), "-b", "kept", "../w").
+			withPre(badFilter()...).warnsOfSeeding(),
+		addScenario("failing checkout through a symlinked path", withStaleStat(setupSymlinkTarget), "../lnk").
+			creating("lnk").withPre(badFilter()...).warnsOfSeeding(),
 	}
 }
 
@@ -133,7 +140,7 @@ func badFilter() []string {
 // sourceScenarios vary what the new worktree is added from.
 func sourceScenarios() []scenario {
 	return []scenario{
-		addScenario("sparse-checkout source", setupSparse, "../w"),
+		addScenario("sparse-checkout source", setupSparse, "../w").withoutSharing(),
 		addScenario("source with a submodule", setupSubmodule, "../w"),
 		newScenario("from a linked worktree", setupLinked, "add", "../x").creating("x").in("w"),
 		newScenario("from a subdirectory of a linked worktree", setupLinked, "add", "../../x").
@@ -155,6 +162,83 @@ func placeScenarios() []scenario {
 		addScenario("space in the path", setupBasic, "-b", "spaced", "../my wt").creating("my wt"),
 		addScenario("unicode in the path", setupBasic, "-b", "unicode", "../\u00fcn\u00ef").creating("\u00fcn\u00ef"),
 		addScenario("newline in the path", setupBasic, "-b", "newline", "../a\nb").creating("a\nb"),
+	}
+}
+
+// seedScenarios are the cases in which seeding must leave a file to git, or
+// not seed at all, so that the new worktree is what native git writes: each
+// property of the source that a clone would carry over or that conversion
+// changes, and the states of the source that the clone must not reflect.
+func seedScenarios() []scenario {
+	crlf := withAttributes("*.txt eol=crlf", nil)
+
+	return []scenario{
+		// The group-writable file is the one whose metadata no platform lets a clone
+		// carry; the others differ only on some platforms.
+		addScenario("source metadata that differs from git's", setupMetadata, "../w").
+			sharing(bigFile, "meta/plain.txt", "private/inside.txt", "a.txt").notSharing("meta/group.txt"),
+		addScenario("source metadata at another commit", setupMetadata, "-d", "../w", "other"),
+		addScenario("assume-unchanged and skip-worktree entries", setupHidden, "../w").
+			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),
+		addScenario("text=auto", withAttributes("* text=auto", nil), "../w").sharing(bigFile, "a.txt", "bin/run.sh"),
+		addScenario("a CRLF file in the source", setupCRLFSource, "../w").sharing(bigFile, "a.txt").notSharing("crlf.txt"),
+		addScenario("eol=crlf", crlf, "../w").sharing(bigFile, "bin/run.sh").notSharing("a.txt", "dir/b.txt"),
+		addScenario("eol=crlf at another commit", crlf, "-d", "../w", "other"),
+		addScenario("core.autocrlf=true", setupBasic, "../w").withPre("-c", "core.autocrlf=true").
+			withoutSharing(),
+		addScenario("core.autocrlf=input", setupBasic, "../w").withPre("-c", "core.autocrlf=input").sharing(bigFile, "a.txt"),
+		addScenario("core.eol=crlf with text=auto", withAttributes("* text=auto", nil), "../w").
+			withPre("-c", "core.eol=crlf").withoutSharing(),
+		// Checkout reads attributes from this tree before the index; check-attr
+		// --cached would read the index only.
+		addScenario("attr.tree", setupAttrTree, "../w").withPre("-c", "attr.tree="+attrTreeRef).
+			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),
+		addScenario("GIT_ATTR_SOURCE", setupAttrTree, "../w").withEnv(attrSourceEnv).
+			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),
+		addScenario("ident", setupIdent, "../w").sharing(bigFile, "a.txt").notSharing("stamp.id"),
+		addScenario("a filter from -c", setupFilter, "../w").withPre(filterConfig()...).
+			sharing(bigFile, "a.txt").notSharing("hello.f"),
+		// Native marks every entry that checkout writes assume-unchanged.
+		addScenario("core.ignoreStat", withIgnoreStat(setupBasic), "../w").sharing(bigFile, "a.txt", "bin/run.sh"),
+		addScenario("core.ignoreStat at another commit", withIgnoreStat(setupBasic), "-d", "../w", "other").
+			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),
+		addScenario("core.ignoreStat with a CRLF file in the source", withIgnoreStat(setupCRLFSource), "../w").
+			sharing(bigFile, "a.txt").notSharing("crlf.txt"),
+		addScenario("core.ignoreStat with a gitlink", withIgnoreStat(setupGitlink), "../w").
+			sharing(bigFile, "a.txt", "bin/run.sh"),
+		addScenario("symlinks and a gitlink", setupGitlink, "../w").sharing(bigFile, "a.txt", "bin/run.sh"),
+		addScenario("case-only name pairs", setupCasePairs, "../w").unchecked().sharing(bigFile, "a.txt", "pairs/other.txt"),
+		addScenario("target on another filesystem", withXdev(setupBasic), "../xdev/w").creating("xdev/w").withoutSharing(),
+	}
+}
+
+// withXdev returns a setup that runs setup, then links "xdev" to a directory on
+// another file system.
+func withXdev(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
+	return func(t *testing.T, sbx *sandbox) {
+		t.Helper()
+
+		sbx.linkXdev(t)
+		setup(t, sbx)
+	}
+}
+
+// TestStaleStatForcesHashing checks what the failing-checkout scenarios rely on:
+// after withStaleStat, "git ls-files -m" has to hash a.txt through its filter, so
+// it fails with the filter that setupBadFilter's attributes name. Git compares
+// times at one-second granularity, so a rewrite of the file would not do it
+// when the index was written in the same second.
+func TestStaleStatForcesHashing(t *testing.T) {
+	t.Parallel()
+
+	sbx := newSandbox(t, "A")
+	withStaleStat(setupBadFilter)(t, sbx)
+
+	args := append(badFilter(), "ls-files", "-m")
+	got := execIn(t, sbx.path(repoDir), sbx.env, "git", args...)
+
+	if got.code == 0 {
+		t.Errorf("ls-files -m succeeded: it didn't hash a.txt through the failing filter\n%s", got.stderr)
 	}
 }
 

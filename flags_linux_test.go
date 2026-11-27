@@ -1,8 +1,18 @@
 package main_test
 
-import "os"
+import (
+	"os"
+	"testing"
+)
+
+// testXattr names the extended attribute that setups put on files. Linux only
+// lets a regular user set names in the "user." namespace.
+const testXattr = "user.coworktree"
 
 // bsdFlags returns "-": Linux has no BSD file flags.
 func bsdFlags(_ os.FileInfo) string {
 	return "-"
 }
+
+// setNodump does nothing: Linux has no BSD file flags.
+func setNodump(*testing.T, string) {}

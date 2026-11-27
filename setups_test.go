@@ -3,6 +3,7 @@ package main_test
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -13,6 +14,12 @@ const (
 	perm644 os.FileMode = 0o644
 	perm755 os.FileMode = 0o755
 )
+
+// bigFile is a tracked file of setupBasic that is 64 KiB. btrfs keeps a file of up
+// to 2 KiB inline, in its metadata, where a clone can't share anything, so the
+// scenarios that expect clones name this file too: it is large enough to be one
+// on any file system.
+const bigFile = "big.dat"
 
 // setupBasic creates "repo" with a commit on main, and a branch "other" that
 // differs from it in every way a checkout has to reproduce: modified, added and
@@ -34,6 +41,7 @@ func setupBasic(t *testing.T, sbx *sandbox) {
 	sbx.write(t, "repo/gone.txt", "removed\n", perm644)
 	sbx.write(t, "repo/café/ünï.txt", "unicode\n", perm644)
 	sbx.write(t, "repo/.gitignore", "ignored.log\nbuild/\n", perm644)
+	sbx.write(t, "repo/"+bigFile, strings.Repeat("0123456789abcdef", 4096), perm644)
 	sbx.git(t, "repo", "add", "-A")
 	sbx.git(t, "repo", "commit", "-q", "-m", "main")
 
@@ -233,4 +241,227 @@ func setupSymlinkTarget(t *testing.T, sbx *sandbox) {
 	}
 
 	sbx.symlink(t, "lnk", "target")
+}
+
+// commitAll commits everything in "repo" with the message msg.
+func commitAll(t *testing.T, sbx *sandbox, msg string) {
+	t.Helper()
+
+	sbx.git(t, "repo", "add", "-A")
+	sbx.git(t, "repo", "commit", "-q", "-m", msg)
+}
+
+// setupMetadata adds to setupBasic files and directories that git would never
+// create as they are: a group-writable file, one with an extended attribute,
+// one with a BSD flag (macOS), a directory with mode 0700 and one that is
+// setgid (where this user may set that). A clone would copy all of these, so
+// seeding must leave them to git, and the new worktree gets git's defaults.
+// Files in the odd directories have plain modes themselves, so only the
+// directories differ.
+func setupMetadata(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	setupBasic(t, sbx)
+
+	sbx.write(t, "repo/meta/plain.txt", "plain\n", perm644)
+	sbx.write(t, "repo/meta/group.txt", "group-writable\n", 0o664)
+	sbx.write(t, "repo/meta/xattr.txt", "extended attribute\n", perm644)
+	sbx.write(t, "repo/meta/flag.txt", "BSD flag\n", perm644)
+	sbx.write(t, "repo/private/inside.txt", "in a private directory\n", perm644)
+	sbx.write(t, "repo/setgid/inside.txt", "in a setgid directory\n", perm644)
+
+	setXattr(t, sbx.path("repo/meta/xattr.txt"))
+	setNodump(t, sbx.path("repo/meta/flag.txt"))
+
+	for dir, perm := range map[string]os.FileMode{"repo/private": 0o700, "repo/setgid": 0o755 | os.ModeSetgid} {
+		err := os.Chmod(sbx.path(dir), perm)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	commitAll(t, sbx, "metadata")
+}
+
+// setupHidden adds to setupBasic two files that the source's index doesn't
+// describe: an assume-unchanged file and a skip-worktree file, which is absent
+// from the source's directory. The assume-unchanged file has other content of
+// the same size, which only the index flag keeps out of the clone.
+func setupHidden(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	setupBasic(t, sbx)
+
+	sbx.git(t, "repo", "update-index", "--assume-unchanged", "a.txt")
+	sbx.write(t, "repo/a.txt", "A\n", perm644)
+
+	sbx.git(t, "repo", "update-index", "--skip-worktree", "dir/b.txt")
+	sbx.remove(t, "repo/dir/b.txt")
+}
+
+// withAttributes returns a setup that commits a .gitattributes file with attrs
+// on top of setupBasic, and then the files that extra writes. Files are written
+// before the attributes take effect, so the source holds the bytes of the
+// blobs.
+func withAttributes(attrs string, extra func(t *testing.T, sbx *sandbox)) func(*testing.T, *sandbox) {
+	return func(t *testing.T, sbx *sandbox) {
+		t.Helper()
+
+		setupBasic(t, sbx)
+
+		if extra != nil {
+			extra(t, sbx)
+		}
+
+		sbx.write(t, "repo/.gitattributes", attrs+"\n", perm644)
+		commitAll(t, sbx, "attributes")
+	}
+}
+
+// setupCRLFSource commits an LF file under "text=auto eol=lf" the way a user
+// does on a CRLF system: the file is written with CRLF, and "git add"
+// normalizes the blob to LF while the index records the CRLF file's stat data.
+// The source is clean, a refresh in the new worktree accepts a clone of the
+// file, and so would git's reset; native git writes LF.
+func setupCRLFSource(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	withAttributes("* text=auto eol=lf", nil)(t, sbx)
+
+	sbx.write(t, "repo/crlf.txt", "one\r\ntwo\r\n", perm644)
+	commitAll(t, sbx, "crlf file")
+}
+
+// setupIdent commits a file that "ident" expands on checkout. The source holds
+// the unexpanded bytes, and a clone is as large as the blob.
+func setupIdent(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	withAttributes("*.id ident", func(t *testing.T, sbx *sandbox) {
+		t.Helper()
+
+		sbx.write(t, "repo/stamp.id", "$Id$\n", perm644)
+	})(t, sbx)
+}
+
+// setupFilter commits files that the filter "x" converts, with attributes only:
+// the command line configures the filter, so the source never ran it. The
+// smudge filter upper-cases and the clean filter lower-cases, so a clone of the
+// lower-case source passes refresh and has the blob's size.
+func setupFilter(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	withAttributes("*.f filter=x", func(t *testing.T, sbx *sandbox) {
+		t.Helper()
+
+		sbx.write(t, "repo/hello.f", "hello\n", perm644)
+	})(t, sbx)
+}
+
+// filterConfig returns the command-line configuration of the filter "x".
+func filterConfig() []string {
+	return []string{"-c", "filter.x.smudge=tr a-z A-Z", "-c", "filter.x.clean=tr A-Z a-z"}
+}
+
+// setupGitlink adds to setupBasic a submodule's gitlink with its empty
+// directory, without a .gitmodules file.
+func setupGitlink(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	setupBasic(t, sbx)
+
+	head := strings.TrimSpace(sbx.git(t, "repo", "rev-parse", "HEAD"))
+	sbx.git(t, "repo", "update-index", "--add", "--cacheinfo", "160000,"+head+",vendor/mod")
+	sbx.git(t, "repo", "commit", "-q", "-m", "gitlink")
+
+	err := os.MkdirAll(sbx.path("repo/vendor/mod"), 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setupCasePairs adds to setupBasic paths that differ only in case. On a
+// case-insensitive file system each pair shares one file, and native git
+// leaves the last one it writes. The commit is built from blobs, because the
+// source can't hold both files there. Besides pairs of files, it has a file and
+// a directory with the same name in different case, and two directories that
+// differ in case and hold different files.
+func setupCasePairs(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	setupBasic(t, sbx)
+
+	blobs := map[string]string{}
+
+	contents := []string{"upper\n", "lower\n", "dir upper\n", "dir lower\n", "file\n", "in dir\n", "p\n", "q\n"}
+
+	for _, content := range contents {
+		blobs[content] = strings.TrimSpace(sbx.gitInput(t, "repo", content, "hash-object", "-w", "--stdin"))
+	}
+
+	for path, content := range map[string]string{
+		"pairs/Name.txt": "upper\n", "pairs/name.txt": "lower\n", "pairs/Dir/x": "dir upper\n", "pairs/dir/x": "dir lower\n",
+		// A file and a directory, and two directories with different files.
+		"pairs/Foo": "file\n", "pairs/foo/bar": "in dir\n", "pairs/Mixed/p": "p\n", "pairs/mixed/q": "q\n",
+	} {
+		sbx.git(t, "repo", "update-index", "--add", "--cacheinfo", "100644,"+blobs[content]+","+path)
+	}
+
+	sbx.write(t, "repo/pairs/other.txt", "unrelated\n", perm644)
+	sbx.git(t, "repo", "add", "pairs/other.txt")
+	sbx.git(t, "repo", "commit", "-q", "-m", "case pairs")
+	sbx.git(t, "repo", "reset", "-q", "--hard")
+}
+
+// withStaleStat returns a setup that runs setup and then clears the stat data
+// that the source's index holds for a.txt: git then can't tell from the file's
+// metadata that it is unchanged, and whatever asks whether it is modified has to
+// hash it, through its filter. (Rewriting the file did not reliably do it: the
+// scenarios that rely on the hash were seen to skip it, when git judged the
+// file's stat data unchanged.)
+func withStaleStat(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
+	return func(t *testing.T, sbx *sandbox) {
+		t.Helper()
+
+		setup(t, sbx)
+
+		oid := strings.TrimSpace(sbx.git(t, "repo", "rev-parse", ":a.txt"))
+		sbx.git(t, "repo", "update-index", "--cacheinfo", "100644,"+oid+",a.txt")
+	}
+}
+
+// withIgnoreStat returns a setup that runs setup and then sets core.ignoreStat
+// in the repository, so that every worktree reads it. It comes after the source's
+// files are added: entries that git writes under the setting are all
+// assume-unchanged, and seeding leaves those to git.
+func withIgnoreStat(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
+	return func(t *testing.T, sbx *sandbox) {
+		t.Helper()
+
+		setup(t, sbx)
+		sbx.git(t, "repo", "config", "core.ignoreStat", "true")
+	}
+}
+
+// attrTreeRef names a commit whose tree holds only a .gitattributes file with
+// "*.txt text eol=crlf", for attr.tree and GIT_ATTR_SOURCE to point at.
+const attrTreeRef = "refs/attrs/tree"
+
+// setupAttrTree adds to setupBasic the commit that attrTreeRef names. The commit
+// is no part of any branch, and no .gitattributes file is in the repository.
+func setupAttrTree(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	setupBasic(t, sbx)
+
+	blob := strings.TrimSpace(sbx.gitInput(t, "repo", "*.txt text eol=crlf\n", "hash-object", "-w", "--stdin"))
+	tree := strings.TrimSpace(sbx.gitInput(t, "repo", "100644 blob "+blob+"\t.gitattributes\n", "mktree"))
+	commit := strings.TrimSpace(sbx.git(t, "repo", "commit-tree", tree, "-m", "attributes"))
+
+	sbx.git(t, "repo", "update-ref", attrTreeRef, commit)
+}
+
+// attrSourceEnv points GIT_ATTR_SOURCE at attrTreeRef.
+func attrSourceEnv(*sandbox) []string {
+	return []string{"GIT_ATTR_SOURCE=" + attrTreeRef}
 }

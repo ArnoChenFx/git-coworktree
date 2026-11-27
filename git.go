@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"os"
 	"os/exec"
@@ -64,6 +65,13 @@ func newGit(execPath string) (git, error) {
 func (g git) forHook(abs string) git {
 	g.dir = abs
 	g.env = dropEnv(g.environ(), "GIT_DIR", "GIT_WORK_TREE")
+
+	return g
+}
+
+// at returns a git that runs in dir and keeps g's environment.
+func (g git) at(dir string) git {
+	g.dir = dir
 
 	return g
 }
@@ -141,9 +149,15 @@ func (g git) command(ctx context.Context, args []string) *exec.Cmd {
 // directly: a failure folds it into the returned error, so internal queries
 // such as rev-parse in a bare repo stay silent.
 func (g git) query(ctx context.Context, args ...string) ([]byte, error) {
+	return g.queryInput(ctx, nil, args...)
+}
+
+// queryInput is query with stdin as git's standard input. A nil stdin is empty.
+func (g git) queryInput(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
 	var stdout, stderr bytes.Buffer
 
 	cmd := g.command(ctx, args)
+	cmd.Stdin = stdin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 

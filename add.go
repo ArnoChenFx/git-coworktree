@@ -13,6 +13,8 @@ import (
 	"syscall"
 
 	"github.com/spf13/pflag" //nolint:depguard // pflag is a declared dependency; it parses the options of "worktree add".
+
+	"go.dw1.io/git-coworktree/internal/reflink" //nolint:depguard // the module's own clone primitive; depguard's default list denies every non-stdlib import.
 )
 
 // The options of "git worktree add" are modelled in pflag, which parses a
@@ -129,7 +131,9 @@ type addOpts struct {
 	track, guessRemote, relativePaths toggle
 	help                              toggle
 	paths                             []string
-	// remove deletes a worktree that could not be populated.
+	// clone is what seeding clones files with, and remove what deletes a
+	// worktree that could not be populated. Tests replace them.
+	clone  cloneFunc
 	remove removeFunc
 }
 
@@ -204,6 +208,7 @@ func parseAdd(args []string) (*addOpts, bool) {
 
 	var opts addOpts
 
+	opts.clone = reflink.CloneFile
 	opts.remove = removeWorktree
 
 	flagSet := opts.flags()
@@ -307,6 +312,11 @@ const (
 // needsGit reports whether the environment requires "git worktree add" to
 // handle the command itself.
 func (o *addOpts) needsGit(runner git) bool {
+	// Without a clone primitive the seeding step could never clone anything.
+	if !reflink.Supported {
+		return true
+	}
+
 	// Git's reset child inherits GIT_INDEX_FILE, so a native add writes the new
 	// worktree's index to that file. The copy-on-write path never sees it.
 	_, ok := os.LookupEnv("GIT_INDEX_FILE")
@@ -341,19 +351,21 @@ func atLeast(versionOutput string, major, minor int) bool {
 }
 
 // runAdd runs "git coworktree add".
-func runAdd(runner git, args []string) error {
+func runAdd(runner git, args []string, umask os.FileMode) error {
 	opts, ok := parseAdd(args)
 	if !ok || opts.needsGit(runner) {
 		return execWorktree(runner, append([]string{subAdd}, args...))
 	}
 
-	return opts.create(runner)
+	return opts.create(runner, umask)
 }
 
 // create adds the worktree the way "git worktree add" does: git creates it
-// without a checkout, and the same "git reset --hard" that git runs itself
-// populates it.
-func (o *addOpts) create(runner git) error {
+// without a checkout, seeding clones what it can, and the same "git reset
+// --hard" that git runs itself writes the rest.
+func (o *addOpts) create(runner git, umask os.FileMode) error {
+	toplevel := topLevel(runner)
+
 	// The signals are caught before anything is made, as git catches them before
 	// it makes its own junk (builtin/worktree.c:483-488). The first one doesn't
 	// reach the git that adds the worktree, even if it arrives before git starts,
@@ -376,12 +388,19 @@ func (o *addOpts) create(runner git) error {
 		return guard.end(err, nil)
 	}
 
-	created, err := o.locate(ctx, runner)
+	created, list, err := o.locate(ctx, runner)
 	if err != nil || ctx.Err() != nil {
 		return guard.end(err, func() { o.removeRegistered(runner) })
 	}
 
-	oid, err := o.populateGuarded(ctx, guard, runner, created.path)
+	var seed *seeder
+
+	src, hasSource := selectSource(runner, toplevel, list, created)
+	if hasSource {
+		seed = newSeeder(src, runner.inWorktree(created.path), umask, o.clone)
+	}
+
+	oid, err := o.populateGuarded(ctx, guard, runner, created.path, seed)
 	if err != nil {
 		return err
 	}
@@ -481,7 +500,7 @@ func (g signalGuard) end(err error, cleanup func()) error {
 // working directory can differ from the physical one that git and the kernel
 // use, and ".." then leads somewhere else.
 func (o *addOpts) removeRegistered(runner git) {
-	created, err := o.locate(context.Background(), runner)
+	created, _, err := o.locate(context.Background(), runner)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "warning: could not remove the new worktree:", err)
 
@@ -497,8 +516,10 @@ func (o *addOpts) removeRegistered(runner git) {
 // signal then ends the process as it would have ended git. Once populateGuarded
 // returns successfully, the worktree is kept: signals have their usual effect
 // again, as they do for git while it runs the hook.
-func (o *addOpts) populateGuarded(ctx context.Context, guard signalGuard, runner git, path string) (string, error) {
-	oid, err := o.populate(ctx, runner.inWorktree(path))
+func (o *addOpts) populateGuarded(
+	ctx context.Context, guard signalGuard, runner git, path string, seed *seeder,
+) (string, error) {
+	oid, err := o.populate(ctx, runner.inWorktree(path), seed)
 	sig, interrupted := guard.disarm()
 
 	if !interrupted && err == nil {
@@ -553,28 +574,35 @@ func (o *addOpts) runAdd(ctx context.Context, runner git) error {
 	return runner.run(ctx, args...)
 }
 
-// locate returns the registered worktree that runAdd created. If it can't find
-// the worktree, the worktree it returns is empty.
-func (o *addOpts) locate(ctx context.Context, runner git) (worktree, error) {
+// locate returns the registered worktree that runAdd created and all registered
+// worktrees. If it can't find the worktree, the worktree it returns is empty.
+func (o *addOpts) locate(ctx context.Context, runner git) (worktree, []worktree, error) {
 	list, err := listWorktreesIn(ctx, runner)
 	if err != nil {
-		return worktree{}, err
+		return worktree{}, nil, err
 	}
 
-	return findCreated(list, o.paths[0])
+	created, err := findCreated(list, o.paths[0])
+
+	return created, list, err
 }
 
 // populate writes the worktree's files and index, and returns the commit it
-// has checked out. inside targets the new worktree.
+// has checked out. inside targets the new worktree. A seed that isn't nil clones
+// files from its source before git writes the rest.
 //
 // When ctx is canceled, populate stops what it started. It returns only after
 // everything it started, processes and goroutines alike, has stopped: the caller
 // then removes the worktree's directories, and nothing may write into them
 // meanwhile.
-func (o *addOpts) populate(ctx context.Context, inside git) (string, error) {
+func (o *addOpts) populate(ctx context.Context, inside git, seed *seeder) (string, error) {
 	out, err := inside.query(ctx, "rev-parse", "HEAD")
 	if err != nil {
 		return "", err
+	}
+
+	if seed != nil {
+		seed.bestEffort(ctx, strings.TrimSpace(string(out)))
 	}
 
 	// This is the command and environment of git's own checkout step
