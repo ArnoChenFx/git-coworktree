@@ -1,0 +1,89 @@
+package reflink
+
+import (
+	"errors"
+	"fmt"
+	"os"
+
+	"golang.org/x/sys/unix" //nolint:depguard // the only dependency for clone syscalls; the default depguard list denies every non-stdlib import
+)
+
+// Supported reports whether this build has a clone primitive. When it is
+// false, every clone fails with an error that [IsUnsupported] recognizes.
+const Supported = true
+
+// CloneFile creates name in dstDir and clones the open file src into it with
+// the FICLONE ioctl. It never falls back to copy_file_range(2) or a read and
+// write loop, which would copy the data when the filesystem can't share it.
+//
+// The file is created exclusively, so the call fails with EEXIST and leaves
+// an existing file alone. perm is the mode git would give the file, 0666 or
+// 0777; the kernel applies the process umask, as it does for git. If the
+// clone fails, the new file is removed.
+func CloneFile(src, dstDir *os.File, name string, perm os.FileMode) error {
+	err := checkName(name)
+	if err != nil {
+		return err
+	}
+
+	return withFDs(src, dstDir, func(srcFD, dirFD int) error {
+		return cloneFile(srcFD, dirFD, name, perm)
+	})
+}
+
+func cloneFile(srcFD, dirFD int, name string, perm os.FileMode) error {
+	const flags = unix.O_WRONLY | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_CLOEXEC
+
+	dstFD, err := unix.Openat(dirFD, name, flags, uint32(perm.Perm()))
+	if err != nil {
+		return fmt.Errorf("reflink: openat %q: %w", name, err)
+	}
+
+	err = unix.IoctlFileClone(dstFD, srcFD)
+	if err != nil {
+		err = fmt.Errorf("reflink: ficlone %q: %w", name, err)
+	}
+
+	// A failed close can mean the filesystem lost the clone, so it fails the
+	// call just like a failed ioctl.
+	closeErr := unix.Close(dstFD)
+	if closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("reflink: close %q: %w", name, closeErr))
+	}
+
+	if err == nil {
+		return nil
+	}
+
+	// This call made the file: O_EXCL created it above, so removing it can't hit
+	// a file that existed before the call.
+	unlinkErr := unix.Unlinkat(dirFD, name, 0)
+	if unlinkErr != nil {
+		err = errors.Join(err, fmt.Errorf("reflink: unlinkat %q: %w", name, unlinkErr))
+	}
+
+	return err
+}
+
+// CloneDir always fails on Linux, which has no directory clone. The caller
+// clones files one by one.
+func CloneDir(_, _ *os.File, name string) error {
+	err := checkName(name)
+	if err != nil {
+		return err
+	}
+
+	return errUnsupported
+}
+
+// isUnsupportedErrno matches what FICLONE returns on a filesystem without
+// reflink support (EOPNOTSUPP, as on ext4 and tmpfs), on one that doesn't
+// implement the ioctl at all (ENOTTY), across mounts (EXDEV), and for
+// descriptors the filesystem rejects (EINVAL, EBADF).
+func isUnsupportedErrno(err error) bool {
+	return errors.Is(err, unix.EOPNOTSUPP) ||
+		errors.Is(err, unix.EXDEV) ||
+		errors.Is(err, unix.EINVAL) ||
+		errors.Is(err, unix.EBADF) ||
+		errors.Is(err, unix.ENOTTY)
+}
