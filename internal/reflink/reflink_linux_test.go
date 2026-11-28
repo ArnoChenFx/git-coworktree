@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"go.dw1.io/git-coworktree/internal/reflink" //nolint:depguard // the package under test; the default depguard list denies every import
 )
@@ -210,6 +211,40 @@ func TestCloneFileOnReflinkFS(t *testing.T) {
 				checkShared(t, work)
 			})
 		}
+	}
+}
+
+func TestCloneFileKeepsMtimeOnReflinkFS(t *testing.T) {
+	t.Parallel()
+
+	// Nanoseconds that no second or microsecond rounding keeps.
+	past := time.Date(2001, time.February, 3, 4, 5, 6, 123456789, time.UTC)
+
+	for _, dir := range fsDirs(t, reflinkDirsEnv) {
+		t.Run(dir, func(t *testing.T) {
+			t.Parallel()
+
+			src := writeSource(t, dir, 0o644)
+
+			err := os.Chtimes(filepath.Join(dir, "src"), past, past)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = reflink.CloneFile(src, openFile(t, dir), "out", 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			info, err := os.Lstat(filepath.Join(dir, "out"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := info.ModTime(); !got.Equal(past) {
+				t.Errorf("clone mtime = %s, want the source's %s", got.Format(time.RFC3339Nano), past.Format(time.RFC3339Nano))
+			}
+		})
 	}
 }
 

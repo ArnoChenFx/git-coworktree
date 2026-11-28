@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"unsafe"
 
 	"golang.org/x/sys/unix" //nolint:depguard // the only dependency for clone syscalls; the default depguard list denies every non-stdlib import
 )
@@ -20,6 +21,13 @@ const Supported = true
 // an existing file alone. perm is the mode git would give the file, 0666 or
 // 0777; the kernel applies the process umask, as it does for git. If the
 // clone fails, the new file is removed.
+//
+// The clone gets src's modification time, as clonefile(2) gives one on macOS.
+// FICLONE alone stamps the new file with the current time, so tracked sources
+// look newer than the build output cloned beside them, and an index that
+// records the clone's stat treats it as racy for the next second. The access
+// time is left alone. A failure to set the time fails the call like a failed
+// ioctl, so no clone keeps a wrong time.
 func CloneFile(src, dstDir *os.File, name string, perm os.FileMode) error {
 	err := checkName(name)
 	if err != nil {
@@ -42,6 +50,8 @@ func cloneFile(srcFD, dirFD int, name string, perm os.FileMode) error {
 	err = unix.IoctlFileClone(dstFD, srcFD)
 	if err != nil {
 		err = fmt.Errorf("reflink: ficlone %q: %w", name, err)
+	} else {
+		err = copyMtime(dstFD, srcFD, name)
 	}
 
 	// A failed close can mean the filesystem lost the clone, so it fails the
@@ -63,6 +73,31 @@ func cloneFile(srcFD, dirFD int, name string, perm os.FileMode) error {
 	}
 
 	return err
+}
+
+// copyMtime gives the file open as dstFD the modification time of srcFD, to the
+// nanosecond, and leaves its access time alone: git's index and build tools
+// compare modification times, not access times. It reads the source after the
+// clone, so a source that changes in between gives the clone a time that is
+// newer than its data, never older.
+func copyMtime(dstFD, srcFD int, name string) error {
+	var stat unix.Stat_t
+
+	err := unix.Fstat(srcFD, &stat)
+	if err != nil {
+		return fmt.Errorf("reflink: fstat the source of %q: %w", name, err)
+	}
+
+	times := [2]unix.Timespec{{Sec: 0, Nsec: unix.UTIME_OMIT}, stat.Mtim}
+
+	// x/sys has no futimens: utimensat(2) with a null path acts on the descriptor.
+	//nolint:gosec // the array lives through the call.
+	_, _, errno := unix.Syscall6(unix.SYS_UTIMENSAT, uintptr(dstFD), 0, uintptr(unsafe.Pointer(&times)), 0, 0, 0)
+	if errno != 0 {
+		return fmt.Errorf("reflink: futimens %q: %w", name, errno)
+	}
+
+	return nil
 }
 
 // CloneDir always fails on Linux, which has no directory clone. The caller
