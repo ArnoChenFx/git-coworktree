@@ -91,21 +91,29 @@ It makes no clones when the filesystem can't clone, when the new worktree is on 
 
 ## The trade
 
-I measured a shell-and-Python prototype of this design, with a warm page cache, on an Apple M5 Pro. On next.js (35,488 tracked files) on APFS, as medians of 10 runs:
+I measured `git coworktree add` against `git worktree add` on an Apple M5 Pro, on APFS under macOS 26.7.3, with a warm page cache. Times are medians of 10 runs after a warmup. Disk is how much free space `df` reports gone after one `add`, over two runs. `du` counts a clone as a full copy, so it can't measure this.
 
-| New worktree's commit | `git worktree add` | `git coworktree add` | Disk used |
-|---|---|---|---|
-| The source's commit | 3.24 s | 5.18 s (1.6×) | 298 MB → 42 MB (86% less) |
-| 200 commits earlier | 3.68 s | 6.05 s (1.6×) | 329 MB → 85 MB (74% less) |
+| Repository (tracked files) | New worktree's commit | `git worktree add` | `git coworktree add` | Disk used |
+|---|---|---|---|---|
+| next.js (35,498) | The source's | 3.78 s | 7.92 s (2.1×) | 313 MiB → 22–37 MiB |
+| next.js | `HEAD~200` | 3.51 s | 5.45 s (1.6×) | 298 MiB → 76–92 MiB |
+| linux v6.12 (86,680) | The source's | 9.10 s | 16.66 s (1.8×) | 1,653 MiB → 38–39 MiB |
+| rust (64,963) | The source's | 5.31 s | 7.75 s (1.5×) | 459 MiB → 31–32 MiB |
+| rust | `HEAD~200` | 5.00 s | 9.49 s (1.9×) | 447 MiB → 149–152 MiB |
 
-On the linux v6.12 tree, cloning file by file, as medians of 3 to 5 runs:
+`HEAD~200` follows first parents: it's 200 commits back on next.js, but 6,444 on rust, which merges. The laptop was in use during the runs, at a load average of 5 to 10, so single runs varied by up to 9.4 seconds, with standard deviations of 0.6 to 3.1 s, and the ratios are rough.
 
-| Filesystem | `git worktree add` | `git coworktree add` | Disk used |
-|---|---|---|---|
-| APFS | 11.68 s | 34.03 s (2.9×) | 1.77 GB → 54 MB |
-| XFS (4 vCPUs) | 9.31 s | 33.32 s (3.6×) | 1.75 GB → 66 MB |
+Most of the extra time is `git update-index --really-refresh`, which hashes every clone on one thread: about 3.8 s of a next.js `add`. The savings shrink as the new worktree's commit diverges from the source's, because only files that are the same in both get cloned. Whole-directory clones also need every file in a directory to match. They held 99.8% of the cloned files on rust at the source's commit, and 24% at `HEAD~200`.
 
-I didn't measure directory clones on the linux tree. Most of the extra time is `git update-index --really-refresh`, which hashes every clone on one thread. The savings shrink as the new worktree's commit diverges from the source's, because only files that are the same in both get cloned.
+On Linux, I measured the same way on XFS with `reflink=1`, on a GitHub Actions runner with 2 vCPUs, kernel 7.0 and git 2.56.1. The file system was on a loop-mounted image. Both disk runs gave the same figure.
+
+| Repository (tracked files) | New worktree's commit | `git worktree add` | `git coworktree add` | Disk used |
+|---|---|---|---|---|
+| next.js (35,509) | The source's | 2.09 s | 5.35 s (2.6×) | 304 MiB → 34 MiB |
+| next.js | `HEAD~200` | 1.96 s | 5.21 s (2.7×) | 304 MiB → 83 MiB |
+| linux v6.12 (86,680) | The source's | 9.25 s | 11.76 s (1.3×) | 1,667 MiB → 63 MiB |
+
+On XFS, `add` on next.js takes more than 2.5 times as long as native, for two reasons. In a profiled run, `git update-index --really-refresh` took as long as a whole native `add`. And Linux can't clone a whole directory, so the single-file clones took almost as long again. The linux tree's ratio is rough: native's runs ranged from 8.6 to 14.3 s.
 
 ## Differences from `git worktree add`
 
