@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -36,12 +37,21 @@ func capture(t *testing.T, sbx *sandbox, scen scenario, rewrite func(string) str
 	state["repo: status"] = query(scen.repo, nil, "status", "--porcelain")
 
 	common := strings.TrimSpace(sbx.git(t, scen.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-	state["repo: admin dirs"] = walk(t, filepath.Join(common, "worktrees"), rewrite, "index")
+	// A split index is named after its checksum, which covers the stat data, so
+	// its name and bytes differ between two runs. Whether there is one doesn't.
+	state["repo: admin dirs"] = walk(t, filepath.Join(common, "worktrees"), rewrite, "index", sharedIndexGlob)
+
+	shared, err := filepath.Glob(filepath.Join(common, "worktrees", "*", sharedIndexGlob))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state["repo: shared indexes"] = strconv.Itoa(len(shared))
 
 	// A scenario that sets GIT_INDEX_FILE decides where git writes an index.
 	alt := sbx.path("alt-index")
 
-	_, err := os.Stat(alt)
+	_, err = os.Stat(alt)
 	if err == nil {
 		state["alt index"] = query(scen.repo, []string{"GIT_INDEX_FILE=" + alt}, "ls-files", "-s")
 	}
@@ -133,6 +143,7 @@ func captureWorktree(t *testing.T, sbx *sandbox, scen scenario, rewrite func(str
 	// The tag is the entry's assume-unchanged and skip-worktree state, which
 	// "ls-files -s" doesn't show: core.ignoreStat marks the entries it writes.
 	state["worktree: index tags"] = query("ls-files", "-v")
+	state["worktree: index version"] = query("update-index", "--show-index-version")
 	state["worktree: status"] = strings.TrimPrefix(scen.statusIn(t, sbx, scen.target, rewrite), "exit 0\n")
 	state["worktree: HEAD"] = query("rev-parse", "HEAD") + query("symbolic-ref", "-q", "HEAD")
 	state["worktree: ORIG_HEAD"] = query("rev-parse", "--verify", "-q", "ORIG_HEAD")
@@ -140,10 +151,14 @@ func captureWorktree(t *testing.T, sbx *sandbox, scen scenario, rewrite func(str
 	state["worktree: branch config"] = query("config", "--local", "--get-regexp", `^branch\.`)
 }
 
+// sharedIndexGlob matches the file name of a split index's shared part.
+const sharedIndexGlob = "sharedindex.*"
+
 // walk describes every entry below root, sorted by path: type and permission
 // bits, BSD flags, extended attributes, and the bytes of a file or the target of
-// a symlink. Names in skip are ignored. rewrite is applied to contents before
-// they are hashed, so absolute paths inside files compare equal.
+// a symlink. Names that match a pattern of skip are ignored. rewrite is applied
+// to contents before they are hashed, so absolute paths inside files compare
+// equal.
 func walk(t *testing.T, root string, rewrite func(string) string, skip ...string) string {
 	t.Helper()
 
@@ -159,7 +174,7 @@ func walk(t *testing.T, root string, rewrite func(string) string, skip ...string
 			return err
 		}
 
-		if path == root || slices.Contains(skip, entry.Name()) {
+		if path == root || skips(skip, entry.Name()) {
 			return nil
 		}
 
@@ -177,6 +192,15 @@ func walk(t *testing.T, root string, rewrite func(string) string, skip ...string
 	}
 
 	return strings.Join(lines, "\n")
+}
+
+// skips reports whether name matches one of the patterns.
+func skips(patterns []string, name string) bool {
+	return slices.ContainsFunc(patterns, func(pattern string) bool {
+		matched, err := filepath.Match(pattern, name)
+
+		return err == nil && matched
+	})
 }
 
 // describe returns one line for the entry at path: its path below root, type and

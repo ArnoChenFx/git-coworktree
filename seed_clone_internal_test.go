@@ -134,7 +134,14 @@ func (fix *seedFixture) git(args ...string) string {
 func newSeedFixture(t *testing.T, setup func(fix *seedFixture), config ...string) *seedFixture {
 	t.Helper()
 
-	runner, root := testRepo(t)
+	return newSeedFixtureWith(t, nil, setup, config...)
+}
+
+// newSeedFixtureWith is newSeedFixture with more arguments for "git init".
+func newSeedFixtureWith(t *testing.T, initArgs []string, setup func(fix *seedFixture), config ...string) *seedFixture {
+	t.Helper()
+
+	runner, root := testRepoWith(t, initArgs...)
 	requireClone(t, root)
 
 	fix := &seedFixture{t: t, runner: runner, repo: runner.dir, wt: "", oid: "", umask: umaskOf(t)}

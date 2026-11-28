@@ -5,25 +5,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 )
-
-// indexHookLog is the file below the sandbox root where the post-index-change hook
-// of withIndexHook logs its calls, one line each.
-const indexHookLog = "index-hook.log"
-
-// withIndexHook returns a setup that runs setup, then installs an executable
-// post-index-change hook in "repo".
-func withIndexHook(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
-	return func(t *testing.T, sbx *sandbox) {
-		t.Helper()
-
-		setup(t, sbx)
-		installHook(t, sbx, "repo/.git/hooks/post-index-change",
-			fmt.Sprintf("#!/bin/sh\necho \"post-index-change $*\" >> %s/%s\n", sbx.root, indexHookLog))
-	}
-}
 
 // indexHookRuns returns how many times the hook of withIndexHook ran in the sandbox.
 func indexHookRuns(t *testing.T, sbx *sandbox) int {
@@ -61,6 +46,44 @@ func setupNoOverlap(t *testing.T, sbx *sandbox) {
 	sbx.git(t, "repo", "checkout", "-q", "main")
 }
 
+// garbledCheckWrapper is a git that runs the real one, and appends bytes to the
+// output of "ls-files -s --debug", the check by git that follows the patch of the
+// index, so that the check fails to parse it. %s is the path of the real git.
+const garbledCheckWrapper = `#!/bin/sh
+unset GIT_EXEC_PATH
+if [ "$1" = ls-files ] && [ "$2" = -s ] && [ "$3" = --debug ]; then
+	"%[1]s" "$@"
+	status=$?
+	printf 'garbled'
+	exit $status
+fi
+exec "%[1]s" "$@"
+`
+
+// withGarbledCheck returns a setup that runs setup, then adds the git of
+// garbledCheckWrapper to "wrapper", for garbledCheckEnv to put first.
+func withGarbledCheck(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
+	return func(t *testing.T, sbx *sandbox) {
+		t.Helper()
+
+		setup(t, sbx)
+
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sbx.write(t, "wrapper/git", fmt.Sprintf(garbledCheckWrapper, realGit), perm755)
+	}
+}
+
+func garbledCheckEnv(sbx *sandbox) []string {
+	return []string{"GIT_EXEC_PATH=" + sbx.path("wrapper")}
+}
+
+// patchIndexOff turns off the patch of the index, so that git's refresh records the clones.
+const patchIndexOff = "coworktree.patchIndex=false"
+
 // nativeIndexHookRuns is how often "git worktree add" runs the post-index-change
 // hook in every case below: the "reset --hard" that ends it writes the index once.
 const nativeIndexHookRuns = 1
@@ -78,19 +101,30 @@ func TestAddRunsThePostIndexChangeHook(t *testing.T) {
 		setup func(*testing.T, *sandbox)
 		args  []string
 		pre   []string
+		// env is added to the environment of coworktree, and not of native git.
+		env func(*sandbox) []string
 		// want is how often coworktree runs the hook.
 		want int
 	}{
+		// The patch writes the index without the hook: read-tree and reset.
+		{"clones recorded by patching the index", setupBasic, []string{pathW}, nil, nil, 2},
 		// read-tree, update-index and reset.
-		{"clones recorded by update-index", setupBasic, []string{pathW}, nil, 3},
+		{
+			"clones recorded by update-index", setupBasic, []string{pathW},
+			[]string{"-c", patchIndexOff}, nil, 3,
+		},
+		// The patched index fails the check by git, so the commit is read into it
+		// again, and update-index and reset follow: read-tree twice, update-index
+		// and reset.
+		{"patched index fails the check", withGarbledCheck(setupBasic), []string{pathW}, nil, garbledCheckEnv, 4},
 		// check-attr finds a conversion on every file, so nothing is cloned and
-		// update-index doesn't run: read-tree and reset.
-		{"files found, none cloned", withAttributes("* text eol=crlf", nil), []string{pathW}, nil, 2},
+		// there is nothing to record: read-tree and reset.
+		{"files found, none cloned", withAttributes("* text eol=crlf", nil), []string{pathW}, nil, nil, 2},
 		// No file of the source is one that the commit has, and read-tree still runs
 		// before that is known: read-tree and reset.
-		{"no file to clone", setupNoOverlap, []string{"-d", pathW, changedBranch}, nil, 2},
+		{"no file to clone", setupNoOverlap, []string{"-d", pathW, changedBranch}, nil, nil, 2},
 		// A checkout that converts to CRLF isn't seeded: reset only.
-		{"not seeded", setupBasic, []string{pathW}, []string{"-c", "core.autocrlf=true"}, 1},
+		{"not seeded", setupBasic, []string{pathW}, []string{"-c", "core.autocrlf=true"}, nil, 1},
 	}
 
 	for _, tcase := range cases {
@@ -108,11 +142,15 @@ func TestAddRunsThePostIndexChangeHook(t *testing.T) {
 			}
 
 			for _, run := range []struct {
+				scen scenario
 				sbx  *sandbox
 				sub  string
 				want int
-			}{{native, subWorktree, nativeIndexHookRuns}, {ours, "coworktree", tcase.want}} {
-				got := scen.run(t, run.sbx, run.sub)
+			}{
+				{scen, native, subWorktree, nativeIndexHookRuns},
+				{scen.withEnv(tcase.env), ours, "coworktree", tcase.want},
+			} {
+				got := run.scen.run(t, run.sbx, run.sub)
 				if got.code != 0 {
 					t.Fatalf("git %s add failed: %+v", run.sub, got)
 				}

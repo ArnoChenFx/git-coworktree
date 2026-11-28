@@ -23,8 +23,8 @@ import (
 //
 // A clone is kept only if it provably holds the bytes a checkout would write:
 // the source file is unmodified, the commit has the same blob at the same path,
-// no conversion applies, and the sizes match. "git update-index --really-refresh"
-// then accepts the clone by hashing it, and git skips it on reset.
+// no conversion applies, and the sizes match. The clone is then hashed, and the
+// index records it (see record), so that git skips it on reset.
 
 // File modes of the entries that seeding clones, as "git ls-files -s" and
 // "git ls-tree" print them. Symlinks (120000) and gitlinks (160000) never are.
@@ -94,15 +94,27 @@ type seeder struct {
 	// listing is the source's index listing, if the caller started it while git
 	// was still making the worktree. seed starts it itself when it is nil.
 	listing *job[[]byte]
+	// hashers is the number of workers that verify the clones.
+	hashers int
 	// inTops is the number of clones that came with a directory clone in the
 	// last seed. Only tests read it.
 	inTops int
+	// outcome is what the last seed's patch of the index returned: nil for success,
+	// else why it didn't apply or which check failed. Only tests read it.
+	outcome error
+	// beforeIndexWrite is called with the path of the index before the patch writes
+	// it, and afterIndexWrite after, with the index that was written and the stat
+	// that it meant to record. Tests use them to cancel seeding, and to corrupt the
+	// file.
+	beforeIndexWrite func(path string)
+	afterIndexWrite  func(path string, written *index, set *patchSet)
 }
 
 func newSeeder(src source, dst git, umask os.FileMode, clone cloneFunc) *seeder {
 	return &seeder{
 		src: src, dst: dst, umask: umask,
-		clone: clone, cloneDir: reflink.CloneDir, workers: seedWorkers, listing: nil, inTops: 0,
+		clone: clone, cloneDir: reflink.CloneDir, workers: seedWorkers, listing: nil,
+		hashers: verifyWorkers(), inTops: 0, outcome: nil, beforeIndexWrite: nil, afterIndexWrite: nil,
 	}
 }
 
@@ -235,17 +247,21 @@ func (s *seeder) seed(ctx context.Context, oid string) ([]string, error) {
 		return nil, err
 	}
 
-	return s.cloneAndRecord(ctx, files)
+	return s.cloneAndRecord(ctx, oid, cfg, files)
 }
 
 // prepare reads the configuration of the new worktree and, if seeding applies,
 // reads the commit oid into its index. The index gives check-attr the commit's
-// .gitattributes, and gives refresh entries to record the clones' stat data in.
-// Without an index, reset would rewrite every file.
+// .gitattributes, and gives record entries to hold the clones' stat data. Without
+// an index, reset would rewrite every file.
 func (s *seeder) prepare(ctx context.Context, oid string) (seedConfig, error) {
 	cfg, err := readSeedConfig(ctx, s.dst)
 	if err != nil || !cfg.seeds() {
 		return cfg, err
+	}
+
+	if cfg.patchIndex {
+		cfg.index = patchTarget(ctx, s.dst)
 	}
 
 	_, err = s.dst.query(ctx, "read-tree", oid)
@@ -287,8 +303,9 @@ func (s *seeder) abandon() {
 }
 
 // cloneAndRecord clones files, whole directories first where it can, and
-// records the clones in the new worktree's index.
-func (s *seeder) cloneAndRecord(ctx context.Context, files []seedFile) ([]string, error) {
+// records the clones in the new worktree's index. The index in cfg, if it is not
+// empty, is the one to patch; see record.
+func (s *seeder) cloneAndRecord(ctx context.Context, oid string, cfg seedConfig, files []seedFile) ([]string, error) {
 	// The first clone that succeeds, whichever pass makes it, ends the probe.
 	var probed atomic.Bool
 
@@ -313,21 +330,8 @@ func (s *seeder) cloneAndRecord(ctx context.Context, files []seedFile) ([]string
 	}
 
 	if len(cloned) > 0 {
-		// With core.ignoreStat, checkout marks every entry it writes
-		// assume-unchanged (read-cache.c:194-195 in git 2.50.1), and a plain
-		// --refresh takes that mark off an entry that lacks it
-		// (read-cache.c:1431-1433). The entries here come from read-tree, so they
-		// lack it, and --really-refresh keeps the mark that checkout would have
-		// set. Otherwise it differs from --refresh only for entries that already
-		// have the mark, and in the bookkeeping for an entry that fails
-		// (read-cache.c:1358, 1396-1397, 1485, 1567-1573), none of which changes
-		// the index's entries.
-		//
-		// Flag order matters: --really-refresh applies the flags before it, and
-		// "--really-refresh -q" exits 1 for a file that needs an update
-		// (update-index.c:741-746, 944-962).
-		_, refreshErr := s.dst.query(ctx, "update-index", "-q", "--really-refresh")
-		err = errors.Join(err, refreshErr)
+		recordErr := s.record(ctx, oid, cfg, cloned)
+		err = errors.Join(err, recordErr)
 	}
 
 	return cloned, err
@@ -339,6 +343,15 @@ type seedConfig struct {
 	ignoreCase bool
 	autocrlf   bool
 	eol        string
+	// patchIndex is false if coworktree.patchIndex turns off the patch of the
+	// index.
+	patchIndex bool
+	// index is the file of the new worktree's index that record patches; empty
+	// where git's refresh must record the clones.
+	index string
+	// ignoreStat is core.ignoreStat: checkout then marks every entry that it writes
+	// assume-valid, and so must the patch.
+	ignoreStat bool
 }
 
 // seeds reports whether seeding applies. A sparse checkout would make "reset
@@ -355,12 +368,22 @@ func readSeedConfig(ctx context.Context, dst git) (seedConfig, error) {
 
 	var err error
 
-	cfg.sparse, err = configBool(ctx, dst, "core.sparseCheckout")
+	cfg.sparse, err = configBool(ctx, dst, "core.sparseCheckout", false)
 	if err != nil {
 		return cfg, err
 	}
 
-	cfg.ignoreCase, err = configBool(ctx, dst, "core.ignoreCase")
+	cfg.ignoreCase, err = configBool(ctx, dst, "core.ignoreCase", false)
+	if err != nil {
+		return cfg, err
+	}
+
+	cfg.patchIndex, err = configBool(ctx, dst, patchConfigKey, true)
+	if err != nil {
+		return cfg, err
+	}
+
+	cfg.ignoreStat, err = configBool(ctx, dst, "core.ignoreStat", false)
 	if err != nil {
 		return cfg, err
 	}
@@ -375,9 +398,10 @@ func readSeedConfig(ctx context.Context, dst git) (seedConfig, error) {
 	return cfg, err
 }
 
-// configBool returns the boolean value of key as git reads it, false if unset.
-func configBool(ctx context.Context, dst git, key string) (bool, error) {
-	out, err := dst.query(ctx, "config", "--type=bool", "--default", "false", "--get", key)
+// configBool returns the boolean value of key as git reads it, and fallback if
+// it's unset.
+func configBool(ctx context.Context, dst git, key string, fallback bool) (bool, error) {
+	out, err := dst.query(ctx, "config", "--type=bool", "--default", strconv.FormatBool(fallback), "--get", key)
 	if err != nil {
 		return false, err
 	}
@@ -400,7 +424,7 @@ func autocrlfIsTrue(ctx context.Context, dst git) (bool, error) {
 		return false, err
 	}
 
-	return configBool(ctx, dst, "core.autocrlf")
+	return configBool(ctx, dst, "core.autocrlf", false)
 }
 
 // lfOutput reports whether a checkout writes LF line endings for every file that
@@ -612,9 +636,11 @@ func conversionAttrs() []string {
 }
 
 // withoutConversion drops the files whose attributes make a checkout convert
-// them. For the rest, checkout writes the blob's bytes unchanged, and the clean
-// conversion that refresh applies can only remove CRs. So "clean(file) == blob"
-// and "size(file) == size(blob)" imply "file == blob". Refresh establishes the
+// them. For the rest, checkout writes the blob's bytes unchanged. The in-process
+// verification hashes the clone's bytes as they are, so a match with the blob's
+// object ID is "file == blob". Git's refresh, the fallback, applies the clean
+// conversion first, which can only remove CRs. So "clean(file) == blob" and
+// "size(file) == size(blob)" imply "file == blob": refresh establishes the
 // first, and the size checks on the source file and on the clone the second.
 func (s *seeder) withoutConversion(ctx context.Context, files []seedFile) ([]seedFile, error) {
 	var paths bytes.Buffer

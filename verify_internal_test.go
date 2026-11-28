@@ -1,0 +1,391 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix" //nolint:depguard // x/sys is a declared dependency; the tests create FIFOs and read file metadata.
+)
+
+// hello is the content of the files that most verify cases name.
+const hello = "hello\n"
+
+// lstatOf returns the stat of path, without following a symlink.
+func lstatOf(t *testing.T, path string) unix.Stat_t {
+	t.Helper()
+
+	var stat unix.Stat_t
+
+	err := unix.Lstat(path, &stat)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return stat
+}
+
+// blobOID returns the object ID that repo gives a blob with content, as git
+// computes it.
+func blobOID(t *testing.T, repo git, content string) []byte {
+	t.Helper()
+
+	out, err := repo.queryInput(t.Context(), strings.NewReader(content), "hash-object", "--stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oid, err := hex.DecodeString(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return oid
+}
+
+// fileOIDs returns the object ID of each file below root, one git process for all.
+func fileOIDs(t *testing.T, repo git, root string, rels []string) [][]byte {
+	t.Helper()
+
+	var paths strings.Builder
+
+	for _, rel := range rels {
+		paths.WriteString(filepath.Join(root, rel) + "\n")
+	}
+
+	out, err := repo.queryInput(t.Context(), strings.NewReader(paths.String()), "hash-object", "--stdin-paths")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var oids [][]byte
+
+	for line := range strings.Lines(string(out)) {
+		oid, err := hex.DecodeString(strings.TrimSpace(line))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		oids = append(oids, oid)
+	}
+
+	return oids
+}
+
+// putFile writes content to rel below dir, and the directories above it.
+func putFile(t *testing.T, dir, rel, content string) {
+	t.Helper()
+
+	path := filepath.Join(dir, rel)
+
+	err := os.MkdirAll(filepath.Dir(path), 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.WriteFile(path, []byte(content), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func openRoot(t *testing.T, dir string) dirOpener { //nolint:ireturn // The opener varies.
+	t.Helper()
+
+	dirs, err := newOpener(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(dirs.close)
+
+	return dirs
+}
+
+// verifyCase is a file of TestVerifyClones. blob is the content that the target's
+// object ID stands for, and ok whether the file must verify.
+type verifyCase struct {
+	name string
+	blob string
+	ok   bool
+}
+
+// verifyFixture builds the files that the cases of TestVerifyClones name, in a
+// directory with the symlinks, directories and FIFOs that a clone must not be.
+func verifyFixture(t *testing.T) string {
+	t.Helper()
+
+	root, outside := t.TempDir(), t.TempDir()
+
+	putFile(t, root, fileOK, hello)
+	putFile(t, root, "sub/deep/nested.txt", "nested\n")
+	putFile(t, root, fileEmpty, "")
+	putFile(t, root, "changed.txt", "HELLO\n")
+	putFile(t, root, "shorter.txt", "hello")
+	putFile(t, root, "longer.txt", hello+"more\n")
+	putFile(t, outside, "inside.txt", hello)
+
+	for name, target := range map[string]string{fileLink: fileOK, "dirlink": outside, "sub/deep/up": "../../ok.txt"} {
+		err := os.Symlink(target, filepath.Join(root, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err := os.Mkdir(filepath.Join(root, "adir"), 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = unix.Mkfifo(filepath.Join(root, "fifo"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return root
+}
+
+// TestVerifyClones checks each way that a file can fail verification, and that
+// the files that pass carry the stat that an lstat shows.
+func TestVerifyClones(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := testRepo(t)
+	root := verifyFixture(t)
+
+	cases := []verifyCase{
+		{fileOK, hello, true},
+		{"sub/deep/nested.txt", "nested\n", true},
+		{fileEmpty, "", true},
+		{"changed.txt", hello, false},
+		{"shorter.txt", hello, false},
+		{"longer.txt", hello, false},
+		{fileLink, hello, false},
+		{"sub/deep/up", hello, false},
+		{"dirlink/inside.txt", hello, false},
+		{"adir", hello, false},
+		{"fifo", hello, false},
+		{"absent", hello, false},
+		{"absent/dir/file", hello, false},
+	}
+
+	targets := make([]verifyTarget, len(cases))
+	for idx, tcase := range cases {
+		targets[idx] = verifyTarget{path: tcase.name, oid: blobOID(t, repo, tcase.blob)}
+	}
+
+	got := verifyClones(t.Context(), openRoot(t, root), sha1Format(), targets, 3)
+
+	for idx, tcase := range cases {
+		if got[idx].ok != tcase.ok {
+			t.Errorf("%s: verified = %v, want %v", tcase.name, got[idx].ok, tcase.ok)
+
+			continue
+		}
+
+		if !tcase.ok {
+			continue
+		}
+
+		stat := lstatOf(t, filepath.Join(root, tcase.name))
+		if want := statDataOf(&stat); got[idx].stat != want {
+			t.Errorf("%s: stat = %+v, want the file's %+v", tcase.name, got[idx].stat, want)
+		}
+	}
+}
+
+func TestVerifyClonesSHA256(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := testRepoWith(t, "--object-format=sha256")
+	root := t.TempDir()
+
+	putFile(t, root, fileOK, hello)
+	putFile(t, root, "bad.txt", "HELLO\n")
+
+	oid := blobOID(t, repo, hello)
+	if len(oid) != sha256Format().hashLen {
+		t.Fatalf("git's object ID has %d bytes, the format says %d", len(oid), sha256Format().hashLen)
+	}
+
+	got := verifyClones(t.Context(), openRoot(t, root), sha256Format(),
+		[]verifyTarget{{path: fileOK, oid: oid}, {path: "bad.txt", oid: oid}}, 2)
+
+	if !got[0].ok || got[1].ok {
+		t.Errorf("verified = %v and %v, want true and false", got[0].ok, got[1].ok)
+	}
+
+	// The same file doesn't verify against a SHA-1 ID, whatever its length.
+	got = verifyClones(t.Context(), openRoot(t, root), sha1Format(), []verifyTarget{{path: fileOK, oid: oid}}, 1)
+	if got[0].ok {
+		t.Error("a SHA-256 object ID verified with SHA-1")
+	}
+}
+
+func TestObjectFormatOf(t *testing.T) {
+	t.Parallel()
+
+	for _, tcase := range []struct {
+		oid     string
+		hashLen int
+		ok      bool
+	}{
+		{strings.Repeat("a", 40), sha1Format().hashLen, true},
+		{strings.Repeat("a", 64), sha256Format().hashLen, true},
+		{strings.Repeat("a", 41), 0, false},
+		{"", 0, false},
+	} {
+		got, ok := objectFormatOf(tcase.oid)
+		if ok != tcase.ok || got.hashLen != tcase.hashLen {
+			t.Errorf("objectFormatOf(%d characters) = %d bytes, %v; want %d bytes, %v",
+				len(tcase.oid), got.hashLen, ok, tcase.hashLen, tcase.ok)
+		}
+	}
+}
+
+// TestVerifyClonesWithManyWorkers runs the pool over more directories and files
+// than it has workers, with one directory large enough to be split.
+func TestVerifyClonesWithManyWorkers(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := testRepo(t)
+	root := t.TempDir()
+
+	rels := make([]string, 0, 24*7+3*verifyChunk+5)
+
+	for dir := range 24 {
+		for file := range 7 {
+			rels = append(rels, fmt.Sprintf("d%02d/f%d", dir, file))
+		}
+	}
+
+	for file := range 3*verifyChunk + 5 {
+		rels = append(rels, fmt.Sprintf("wide/f%04d", file))
+	}
+
+	for _, rel := range rels {
+		putFile(t, root, rel, rel+"\n")
+	}
+
+	targets := make([]verifyTarget, len(rels))
+	for idx, oid := range fileOIDs(t, repo, root, rels) {
+		targets[idx] = verifyTarget{path: rels[idx], oid: oid}
+	}
+
+	for _, workers := range []int{1, 8} {
+		got := verifyClones(t.Context(), openRoot(t, root), sha1Format(), targets, workers)
+
+		for idx, res := range got {
+			if !res.ok {
+				t.Fatalf("%d workers: %s didn't verify", workers, targets[idx].path)
+			}
+		}
+	}
+}
+
+func TestVerifyClonesCanceled(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := testRepo(t)
+	root := t.TempDir()
+
+	putFile(t, root, "a", "a\n")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	got := verifyClones(ctx, openRoot(t, root), sha1Format(), []verifyTarget{{path: "a", oid: blobOID(t, repo, "a\n")}}, 2)
+	if got[0].ok {
+		t.Error("a file verified after the context was canceled")
+	}
+}
+
+// TestSameFile pins the fields that must agree between the two stats of a file.
+func TestSameFile(t *testing.T) {
+	t.Parallel()
+
+	file := filepath.Join(t.TempDir(), "f")
+
+	err := os.WriteFile(file, []byte("x"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	base := lstatOf(t, file)
+
+	for name, change := range map[string]func(st *unix.Stat_t){
+		keySize:      func(stat *unix.Stat_t) { stat.Size++ },
+		keyMtime:     func(stat *unix.Stat_t) { stat.Mtim.Nsec++ },
+		"mtime sec":  func(stat *unix.Stat_t) { stat.Mtim.Sec++ },
+		keyCtime:     func(stat *unix.Stat_t) { stat.Ctim.Nsec++ },
+		"ctime sec":  func(stat *unix.Stat_t) { stat.Ctim.Sec++ },
+		"no change?": func(*unix.Stat_t) {},
+	} {
+		other := base
+
+		change(&other)
+
+		if want := name == "no change?"; sameFile(&base, &other) != want {
+			t.Errorf("sameFile after a change of %s = %v, want %v", name, !want, want)
+		}
+	}
+}
+
+// TestVerifyStreamsFiles hashes a file far larger than any buffer and checks
+// that the allocations stay a small fraction of its size: the file must never be
+// read into memory whole. It runs on its own, with no parallel test running at
+// the same time, because it reads the process's allocation counter.
+//
+//nolint:paralleltest // It reads the process's allocation counter, so no other test may run beside it.
+func TestVerifyStreamsFiles(t *testing.T) {
+	const size = 96 << 20
+
+	repo, _ := testRepo(t)
+	root := t.TempDir()
+	path := filepath.Join(root, "big")
+
+	err := os.WriteFile(path, nil, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = os.Truncate(path, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := repo.query(t.Context(), "hash-object", "--", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oid, err := hex.DecodeString(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dirs := openRoot(t, root)
+	targets := []verifyTarget{{path: "big", oid: oid}}
+
+	var before, after runtime.MemStats
+
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	got := verifyClones(t.Context(), dirs, sha1Format(), targets, 1)
+
+	runtime.ReadMemStats(&after)
+
+	if !got[0].ok {
+		t.Fatal("the big file didn't verify")
+	}
+
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > size/8 {
+		t.Errorf("verifying a %d MiB file allocated %d MiB, want a buffer's worth", size>>20, allocated>>20)
+	}
+}

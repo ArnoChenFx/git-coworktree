@@ -30,6 +30,7 @@ func TestAddParity(t *testing.T) {
 	groups := [][]scenario{
 		branchScenarios(), fileScenarios(), lockScenarios(), hookScenarios(),
 		errorScenarios(), placeScenarios(), sourceScenarios(), passthroughAddScenarios(), seedScenarios(),
+		indexScenarios(),
 	}
 
 	for _, scen := range slices.Concat(groups...) {
@@ -213,6 +214,50 @@ func seedScenarios() []scenario {
 		addScenario("symlinks and a gitlink", setupGitlink, "../w").sharing(bigFile, "a.txt", "bin/run.sh"),
 		addScenario("case-only name pairs", setupCasePairs, "../w").unchecked().sharing(bigFile, "a.txt", "pairs/other.txt"),
 		addScenario("target on another filesystem", withXdev(setupBasic), "../xdev/w").creating("xdev/w").withoutSharing(),
+	}
+}
+
+// indexScenarios vary what the index of the new worktree is like: how git writes
+// it, which git settings change how it compares files, and which tell the patch of
+// the index to give way to git's refresh. Each must end in the files, index and
+// status that native git leaves, with the same blocks shared.
+func indexScenarios() []scenario {
+	shared := []string{bigFile, "a.txt", "dir/b.txt", "bin/run.sh"}
+
+	return []scenario{
+		addScenario("index.version=4", withConfig(setupBasic, "index.version", "4"), "../w").sharing(shared...),
+		addScenario("index.version=4 at another commit", withConfig(setupBasic, "index.version", "4"), "-d", "../w", "other").
+			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),
+		addScenario("feature.manyFiles", withConfig(setupBasic, "feature.manyFiles", "true"), "../w").sharing(shared...),
+		addScenario("index.skipHash", withConfig(setupBasic, "index.skipHash", "true"), "../w").sharing(shared...),
+		addScenario("index.skipHash and index.version=4",
+			withConfig(setupBasic, "index.skipHash", "true", "index.version", "4"), "../w").sharing(shared...),
+		addScenario("core.untrackedCache", withConfig(setupBasic, "core.untrackedCache", "true"), "../w").sharing(shared...),
+		// Git's read-tree doesn't write a split index, so this one takes the patch.
+		addScenario("core.splitIndex", withConfig(setupBasic, "core.splitIndex", "true"), "../w").sharing(shared...),
+		addScenario("core.checkStat=minimal", withConfig(setupBasic, "core.checkStat", "minimal"), "../w").sharing(shared...),
+		addScenario("core.trustctime=false", withConfig(setupBasic, "core.trustctime", "false"), "../w").sharing(shared...),
+		addScenario("fsmonitor hook", withFsmonitorHook(setupBasic), "../w").sharing(shared...),
+		addScenario("post-index-change hook", withIndexHook(setupBasic), "../w").sharing(shared...),
+		addScenario("post-index-change hook defined in the configuration", withConfigHook(setupBasic), "../w").
+			sharing(shared...),
+		addScenario("post-index-change hook at another commit", withIndexHook(setupBasic), "-d", "../w", "other").
+			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),
+		addScenario("SHA-256 repository", setupSHA256, "../w").sharing(shared...),
+		addScenario("SHA-256 repository at another commit", setupSHA256, "-d", "../w", "other").
+			sharing(bigFile, "bin/run.sh").notSharing("a.txt"),
+		addScenario("SHA-256 repository, index.version=4 and index.skipHash",
+			withConfig(setupSHA256, "index.version", "4", "index.skipHash", "true"), "../w").sharing(shared...),
+		addScenario("attributes only at the target commit", setupAttrsAtTarget, "-d", "../w", "other").
+			sharing(bigFile, "bin/run.sh").notSharing("café/ünï.txt"),
+		addScenario("coworktree.patchIndex=false", setupBasic, "../w").withPre("-c", "coworktree.patchIndex=false").
+			sharing(shared...),
+		// The patch marks the entries it records assume-valid, as checkout does, and
+		// the refresh that the kill switch brings back keeps the mark (--really-refresh).
+		addScenario("core.ignoreStat and index.version=4", withIgnoreStat(withConfig(setupBasic, "index.version", "4")),
+			"../w").sharing(shared...),
+		addScenario("core.ignoreStat and coworktree.patchIndex=false", withIgnoreStat(setupBasic), "../w").
+			withPre("-c", "coworktree.patchIndex=false").sharing(shared...),
 	}
 }
 

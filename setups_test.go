@@ -3,6 +3,7 @@ package main_test
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -27,7 +28,21 @@ const bigFile = "big.dat"
 func setupBasic(t *testing.T, sbx *sandbox) {
 	t.Helper()
 
-	sbx.git(t, ".", "init", "-q", "-b", "main", "repo")
+	setupBasicWith(t, sbx)
+}
+
+// setupSHA256 is setupBasic in a repository that names its objects with SHA-256.
+func setupSHA256(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	setupBasicWith(t, sbx, "--object-format=sha256")
+}
+
+// setupBasicWith is setupBasic with more arguments for "git init".
+func setupBasicWith(t *testing.T, sbx *sandbox, initArgs ...string) {
+	t.Helper()
+
+	sbx.git(t, ".", append(append([]string{"init", "-q", "-b", "main"}, initArgs...), "repo")...)
 	sbx.write(t, "repo/a.txt", "a\n", perm644)
 	sbx.write(t, "repo/dir/b.txt", "b\n", perm644)
 	sbx.write(t, "repo/bin/run.sh", "#!/bin/sh\n", perm755)
@@ -457,17 +472,81 @@ func withStaleStat(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) 
 	}
 }
 
-// withIgnoreStat returns a setup that runs setup and then sets core.ignoreStat
-// in the repository, so that every worktree reads it. It comes after the source's
-// files are added: entries that git writes under the setting are all
-// assume-unchanged, and seeding leaves those to git.
-func withIgnoreStat(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
+// withConfig returns a setup that runs setup, then sets the pairs of repository
+// settings in "repo". The source's index is already written by then, so the
+// settings that decide how a new index is written act on the new worktree.
+func withConfig(setup func(*testing.T, *sandbox), pairs ...string) func(*testing.T, *sandbox) {
 	return func(t *testing.T, sbx *sandbox) {
 		t.Helper()
 
 		setup(t, sbx)
-		sbx.git(t, "repo", "config", "core.ignoreStat", "true")
+
+		for pair := range slices.Chunk(pairs, 2) {
+			sbx.git(t, "repo", "config", pair[0], pair[1])
+		}
 	}
+}
+
+// withIgnoreStat returns a setup that runs setup and then sets core.ignoreStat
+// in the repository, so that every worktree reads it. It comes after the source's
+// files are added: entries that git writes under the setting are all
+// assume-unchanged, and seeding skips the source's entries tagged "h"
+// (parseIndexList), so with the setting first nothing would be seeded. The entries
+// that the patch of the index records get the same mark in the new worktree.
+func withIgnoreStat(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
+	return withConfig(setup, "core.ignoreStat", "true")
+}
+
+// indexHookLog is the file below the sandbox root where the post-index-change hook
+// of withIndexHook logs its calls. The scenarios don't compare it: native git runs
+// the hook once, for the index that its reset writes, and coworktree also runs it
+// for the index that read-tree writes before that, and for each write of a fallback.
+const indexHookLog = "index-hook.log"
+
+// withIndexHook returns a setup that runs setup, then installs an executable
+// post-index-change hook in "repo".
+func withIndexHook(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
+	return func(t *testing.T, sbx *sandbox) {
+		t.Helper()
+
+		setup(t, sbx)
+		installHook(t, sbx, "repo/.git/hooks/post-index-change",
+			fmt.Sprintf("#!/bin/sh\necho \"post-index-change $*\" >> %s/%s\n", sbx.root, indexHookLog))
+	}
+}
+
+// withConfigHook returns a setup that runs setup, then defines a post-index-change
+// hook in the configuration, where git 2.54 and later reads it. An older git ignores
+// the settings.
+func withConfigHook(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
+	return withConfig(setup, "hook.idx.event", "post-index-change", "hook.idx.command", "true")
+}
+
+// withFsmonitorHook returns a setup that runs setup, then makes core.fsmonitor a
+// hook that reports every path as changed. It needs no daemon, and has git write
+// the fsmonitor extension and look at every file.
+func withFsmonitorHook(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
+	return func(t *testing.T, sbx *sandbox) {
+		t.Helper()
+
+		setup(t, sbx)
+		installHook(t, sbx, "fsmonitor.sh", "#!/bin/sh\nprintf 'token\\0/\\0'\n")
+		sbx.git(t, "repo", "config", "core.fsmonitor", sbx.path("fsmonitor.sh"))
+	}
+}
+
+// setupAttrsAtTarget is setupBasic with a .gitattributes file on "other" only: the
+// source has none, so a clone of an unchanged *.txt file would hold LF where the
+// target commit makes git write CRLF.
+func setupAttrsAtTarget(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	setupBasic(t, sbx)
+
+	sbx.git(t, "repo", "checkout", "-q", "other")
+	sbx.write(t, "repo/.gitattributes", "*.txt eol=crlf\n", perm644)
+	commitAll(t, sbx, "attributes")
+	sbx.git(t, "repo", "checkout", "-q", "main")
 }
 
 // attrTreeRef names a commit whose tree holds only a .gitattributes file with

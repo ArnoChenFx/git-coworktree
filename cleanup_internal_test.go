@@ -12,6 +12,14 @@ import (
 func testRepo(t *testing.T) (git, string) {
 	t.Helper()
 
+	return testRepoWith(t)
+}
+
+// testRepoWith is testRepo with more arguments for "git init", such as
+// "--object-format=sha256".
+func testRepoWith(t *testing.T, initArgs ...string) (git, string) {
+	t.Helper()
+
 	root := t.TempDir()
 
 	runner, err := newGit("")
@@ -35,7 +43,7 @@ func testRepo(t *testing.T) (git, string) {
 	}
 
 	for _, args := range [][]string{
-		{"init", "-q", "-b", "main"},
+		append([]string{"init", "-q", "-b", "main"}, initArgs...),
 		{"commit", "-q", "--allow-empty", "-m", "first"},
 	} {
 		_, err = runner.query(t.Context(), args...)
