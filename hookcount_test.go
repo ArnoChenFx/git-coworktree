@@ -86,9 +86,9 @@ func TestAddRunsThePostIndexChangeHook(t *testing.T) {
 		// check-attr finds a conversion on every file, so nothing is cloned and
 		// update-index doesn't run: read-tree and reset.
 		{"files found, none cloned", withAttributes("* text eol=crlf", nil), []string{pathW}, nil, 2},
-		// No file of the source is one that the commit has, so seeding ends before
-		// read-tree: reset only.
-		{"no file to clone", setupNoOverlap, []string{"-d", pathW, changedBranch}, nil, 1},
+		// No file of the source is one that the commit has, and read-tree still runs
+		// before that is known: read-tree and reset.
+		{"no file to clone", setupNoOverlap, []string{"-d", pathW, changedBranch}, nil, 2},
 		// A checkout that converts to CRLF isn't seeded: reset only.
 		{"not seeded", setupBasic, []string{pathW}, []string{"-c", "core.autocrlf=true"}, 1},
 	}

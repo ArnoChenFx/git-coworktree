@@ -381,8 +381,14 @@ func (o *addOpts) create(runner git, umask os.FileMode) error {
 	ctx, repeated, disarm, release := armCleanupSignals()
 	guard := signalGuard{disarm: disarm, release: release}
 
+	// The first signal cancels the listing of the source but not the add: the
+	// listing only reads, and it is stopped before anything is removed.
+	listing := listSourceEarly(ctx, runner, toplevel)
+
 	err := o.runAdd(repeated, runner)
 	if err != nil {
+		listing.stop()
+
 		// Git made nothing, removed its junk, or left the empty locked worktree
 		// described above. None of it is add's to remove. If a signal arrived, add
 		// ends by it as git would.
@@ -391,6 +397,8 @@ func (o *addOpts) create(runner git, umask os.FileMode) error {
 
 	created, list, err := o.locate(ctx, runner)
 	if err != nil || ctx.Err() != nil {
+		listing.stop()
+
 		return guard.end(err, func() { o.removeRegistered(runner) })
 	}
 
@@ -399,6 +407,7 @@ func (o *addOpts) create(runner git, umask os.FileMode) error {
 	src, hasSource := selectSource(runner, toplevel, list, created)
 	if hasSource {
 		seed = newSeeder(src, runner.inWorktree(created.path), umask, o.clone)
+		seed.listing = listing
 	}
 
 	oid, err := o.populateGuarded(ctx, guard, runner, created.path, seed)
@@ -602,10 +611,12 @@ func (o *addOpts) locate(ctx context.Context, runner git) (worktree, []worktree,
 // When ctx is canceled, populate stops what it started. It returns only after
 // everything it started, processes and goroutines alike, has stopped: the caller
 // then removes the worktree's directories, and nothing may write into them
-// meanwhile.
+// meanwhile. The seed owns the listing that the caller started, and stops it too.
 func (o *addOpts) populate(ctx context.Context, inside git, seed *seeder) (string, error) {
 	out, err := inside.query(ctx, "rev-parse", "HEAD")
 	if err != nil {
+		seed.abandon()
+
 		return "", err
 	}
 

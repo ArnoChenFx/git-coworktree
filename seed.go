@@ -91,6 +91,9 @@ type seeder struct {
 	clone    cloneFunc
 	cloneDir cloneDirFunc
 	workers  int
+	// listing is the source's index listing, if the caller started it while git
+	// was still making the worktree. seed starts it itself when it is nil.
+	listing *job[[]byte]
 	// inTops is the number of clones that came with a directory clone in the
 	// last seed. Only tests read it.
 	inTops int
@@ -99,8 +102,61 @@ type seeder struct {
 func newSeeder(src source, dst git, umask os.FileMode, clone cloneFunc) *seeder {
 	return &seeder{
 		src: src, dst: dst, umask: umask,
-		clone: clone, cloneDir: reflink.CloneDir, workers: seedWorkers, inTops: 0,
+		clone: clone, cloneDir: reflink.CloneDir, workers: seedWorkers, listing: nil, inTops: 0,
 	}
+}
+
+// errJobStopped is the cause of the cancellation that stop causes. It is no
+// signal, so a git command that it cancels is killed and not asked to exit.
+var errJobStopped = errors.New("job stopped")
+
+// job is a query that runs in a goroutine of its own, with a result to wait for.
+// Whoever starts a job must end it with stop or wait before it goes on to
+// something that the job's git command could disturb, such as removing a
+// directory.
+type job[T any] struct {
+	done   chan struct{}
+	cancel context.CancelCauseFunc
+	val    T
+	err    error
+}
+
+// start runs run in a goroutine, under a context that is canceled when ctx is, or
+// when the job is stopped.
+func start[T any](ctx context.Context, run func(context.Context) (T, error)) *job[T] {
+	ctx, cancel := context.WithCancelCause(ctx)
+	pending := new(job[T])
+	pending.done = make(chan struct{})
+	pending.cancel = cancel
+
+	go func() {
+		defer close(pending.done)
+		defer cancel(nil)
+
+		pending.val, pending.err = run(ctx)
+	}()
+
+	return pending
+}
+
+// wait returns the result of the job once it has finished.
+//
+//nolint:ireturn // T is a type parameter standing for a concrete result, not an interface.
+func (j *job[T]) wait() (T, error) {
+	<-j.done
+
+	return j.val, j.err
+}
+
+// stop cancels the job and returns after it has finished. It does nothing for a
+// nil job and for one that has finished, so it may follow wait.
+func (j *job[T]) stop() {
+	if j == nil {
+		return
+	}
+
+	j.cancel(errJobStopped)
+	<-j.done
 }
 
 // bestEffort seeds the worktree at commit oid. Seeding never fails the add: it
@@ -126,32 +182,51 @@ func seedWarning(err error) string {
 // sorted. An empty result with no error doesn't mean something went wrong:
 // seeding also ends silently where it can't apply.
 //
+// The queries that don't depend on each other run at once: the listing of the
+// source's index, the listing of the commit's tree, and the configuration, which
+// the index of the new worktree follows. Only "read-tree" writes, and nothing
+// stops it but a signal.
+//
 // Canceling ctx stops seeding: git commands are signaled, and the workers take
-// no new file. seed returns only after the last worker has exited, with the
-// cause of the cancellation as its error.
+// no new file. seed returns only after the last query and the last worker have
+// exited, with the cause of the cancellation as its error.
 func (s *seeder) seed(ctx context.Context, oid string) ([]string, error) {
-	cfg, err := readSeedConfig(ctx, s.dst)
+	listing := s.listing
+	if listing == nil {
+		listing = listIndex(ctx, s.src)
+	}
+
+	defer listing.stop()
+
+	tree := start(ctx, func(ctx context.Context) ([]byte, error) {
+		return s.dst.query(ctx, "ls-tree", "-r", "-l", "-z", oid)
+	})
+
+	defer tree.stop()
+
+	prepared := start(ctx, func(ctx context.Context) (seedConfig, error) { return s.prepare(ctx, oid) })
+
+	defer prepared.stop()
+
+	// The config is the first to wait for, because "read-tree" must not be killed
+	// halfway: a failure of another query only stops those that only read.
+	cfg, err := prepared.wait()
+	if err != nil || !cfg.seeds() {
+		return nil, err
+	}
+
+	indexList, err := listing.wait()
 	if err != nil {
 		return nil, err
 	}
 
-	// A sparse checkout would make "reset --hard" delete clones outside the
-	// patterns (unpack-trees.c:565-578). Where checkout converts to CRLF, a
-	// clone of the source's LF file would differ.
-	if cfg.sparse || !lfOutput(cfg.autocrlf, cfg.eol) {
-		return nil, nil
+	treeList, err := tree.wait()
+	if err != nil {
+		return nil, err
 	}
 
-	files, err := s.candidates(ctx, oid, cfg.ignoreCase)
+	files, err := selectFiles(indexList, treeList, cfg.ignoreCase)
 	if err != nil || len(files) == 0 {
-		return nil, err
-	}
-
-	// The index gives check-attr the commit's .gitattributes, and gives refresh
-	// entries to record the clones' stat data in. Without an index, reset would
-	// rewrite every file.
-	_, err = s.dst.query(ctx, "read-tree", oid)
-	if err != nil {
 		return nil, err
 	}
 
@@ -161,6 +236,54 @@ func (s *seeder) seed(ctx context.Context, oid string) ([]string, error) {
 	}
 
 	return s.cloneAndRecord(ctx, files)
+}
+
+// prepare reads the configuration of the new worktree and, if seeding applies,
+// reads the commit oid into its index. The index gives check-attr the commit's
+// .gitattributes, and gives refresh entries to record the clones' stat data in.
+// Without an index, reset would rewrite every file.
+func (s *seeder) prepare(ctx context.Context, oid string) (seedConfig, error) {
+	cfg, err := readSeedConfig(ctx, s.dst)
+	if err != nil || !cfg.seeds() {
+		return cfg, err
+	}
+
+	_, err = s.dst.query(ctx, "read-tree", oid)
+
+	return cfg, err
+}
+
+// listIndex starts "git ls-files" in the source. It reads the source only, so it
+// needs neither the new worktree nor its commit.
+func listIndex(ctx context.Context, src source) *job[[]byte] {
+	return start(ctx, func(ctx context.Context) ([]byte, error) {
+		return src.git.query(ctx, "ls-files", "-z", "-v", "-s", "-m")
+	})
+}
+
+// listSourceEarly starts listIndex before the new worktree exists, if the source
+// is known by then: when the command runs inside a worktree, that worktree is the
+// source, as selectSource says, whatever the new one is. Outside one, the source
+// comes from the list of worktrees that "git worktree add" changes, and seed lists
+// it later.
+func listSourceEarly(ctx context.Context, runner git, toplevel string) *job[[]byte] {
+	if toplevel == "" {
+		return nil
+	}
+
+	var none worktree
+
+	src, _ := selectSource(runner, toplevel, nil, none)
+
+	return listIndex(ctx, src)
+}
+
+// abandon stops the listing that the caller started, for a caller that ends
+// without calling seed. A nil seeder has none.
+func (s *seeder) abandon() {
+	if s != nil {
+		s.listing.stop()
+	}
 }
 
 // cloneAndRecord clones files, whole directories first where it can, and
@@ -216,6 +339,13 @@ type seedConfig struct {
 	ignoreCase bool
 	autocrlf   bool
 	eol        string
+}
+
+// seeds reports whether seeding applies. A sparse checkout would make "reset
+// --hard" delete clones outside the patterns (unpack-trees.c:565-578). Where
+// checkout converts to CRLF, a clone of the source's LF file would differ.
+func (c seedConfig) seeds() bool {
+	return !c.sparse && lfOutput(c.autocrlf, c.eol)
 }
 
 // readSeedConfig reads the configuration of the new worktree, which includes the
@@ -280,22 +410,6 @@ func autocrlfIsTrue(ctx context.Context, dst git) (bool, error) {
 // case.
 func lfOutput(autocrlf bool, eol string) bool {
 	return !autocrlf && !strings.EqualFold(eol, valueCRLF)
-}
-
-// candidates lists the source's clean regular files that the commit oid has
-// unchanged, and drops those that collide on a case-insensitive file system.
-func (s *seeder) candidates(ctx context.Context, oid string, ignoreCase bool) ([]seedFile, error) {
-	indexList, err := s.src.git.query(ctx, "ls-files", "-z", "-v", "-s", "-m")
-	if err != nil {
-		return nil, err
-	}
-
-	treeList, err := s.dst.query(ctx, "ls-tree", "-r", "-l", "-z", oid)
-	if err != nil {
-		return nil, err
-	}
-
-	return selectFiles(indexList, treeList, ignoreCase)
 }
 
 // indexEntry is a regular file of the source's index.
