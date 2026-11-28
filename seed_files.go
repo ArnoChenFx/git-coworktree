@@ -57,12 +57,57 @@ func (s *stopper) stop(err error) {
 	})
 }
 
+// dirOpener opens and creates the directories below the root of one worktree, and
+// keeps a symlink from leading out of the root. newOpener picks the
+// implementation: one call per directory where the OS can resolve a whole path
+// below a directory, and [os.Root], one component at a time, elsewhere.
+type dirOpener interface {
+	// openDir opens the directory rel, a slash-separated path below the root,
+	// or "." for the root itself. The caller closes the file.
+	openDir(rel string) (*os.File, error)
+	// makeDirs creates the directory of every batch, and the parents it lacks.
+	// It runs serially, so that two workers never race to create the same
+	// parent.
+	makeDirs(ctx context.Context, batches []batch) error
+	// close releases the root. The files it opened stay valid.
+	close()
+}
+
+// rootOpener is a dirOpener that goes through [os.Root]. It resolves each
+// component of a path with its own system calls, so a deep directory costs
+// several times its depth, but it needs nothing from the kernel. It follows a
+// symlink that stays inside the root.
+type rootOpener struct {
+	root *os.Root
+}
+
+func newRootOpener(dir string) (dirOpener, error) { //nolint:ireturn // The opener varies.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", dir, err)
+	}
+
+	return rootOpener{root: root}, nil
+}
+
+func (o rootOpener) openDir(rel string) (*os.File, error) {
+	return o.root.Open(rel) //nolint:wrapcheck // The *os.PathError names rel, as the other openers' errors do.
+}
+
+func (o rootOpener) makeDirs(ctx context.Context, batches []batch) error {
+	return createDirs(ctx, batches, func(rel string) error { return o.root.MkdirAll(rel, permDir) })
+}
+
+func (o rootOpener) close() {
+	_ = o.root.Close()
+}
+
 // cloneRun is one pass of the workers over the batches.
 type cloneRun struct {
 	clone   cloneFunc
 	umask   os.FileMode
-	srcRoot *os.Root
-	dstRoot *os.Root
+	srcDirs dirOpener
+	dstDirs dirOpener
 	stopper stopper
 
 	// probed is set by the first clone that succeeds. Until then, an
@@ -83,32 +128,38 @@ func (s *seeder) cloneFiles(ctx context.Context, files []seedFile, probed *atomi
 		return nil, nil
 	}
 
-	// Every read of the source goes through its root, and every write to the
-	// new worktree through its own, so a symlink in either tree can't lead out
-	// of it.
-	srcRoot, err := os.OpenRoot(s.src.root)
+	// Every read of the source goes through its opener, and every write to the new
+	// worktree through its own, so a symlink in either tree can't lead out of it.
+	srcDirs, err := newOpener(s.src.root)
 	if err != nil {
 		return nil, fmt.Errorf("open the source worktree: %w", err)
 	}
 
-	defer func() { _ = srcRoot.Close() }()
+	defer srcDirs.close()
 
-	dstRoot, err := os.OpenRoot(s.dst.dir)
+	dstDirs, err := newOpener(s.dst.dir)
 	if err != nil {
 		return nil, fmt.Errorf("open the new worktree: %w", err)
 	}
 
-	defer func() { _ = dstRoot.Close() }()
+	defer dstDirs.close()
 
+	return s.cloneBatches(ctx, srcDirs, dstDirs, files, probed)
+}
+
+// cloneBatches clones the files, grouped by directory, from srcDirs to dstDirs.
+func (s *seeder) cloneBatches(
+	ctx context.Context, srcDirs, dstDirs dirOpener, files []seedFile, probed *atomic.Bool,
+) ([]string, error) {
 	batches := groupByDir(files)
 
-	err = createDirs(ctx, dstRoot, batches)
+	err := dstDirs.makeDirs(ctx, batches)
 	if err != nil {
 		return nil, err
 	}
 
 	run := cloneRun{
-		clone: s.clone, umask: s.umask, srcRoot: srcRoot, dstRoot: dstRoot,
+		clone: s.clone, umask: s.umask, srcDirs: srcDirs, dstDirs: dstDirs,
 		stopper: stopper{once: sync.Once{}, err: nil, stopped: atomic.Bool{}},
 		probed:  probed, mu: sync.Mutex{}, cloned: nil,
 	}
@@ -140,16 +191,15 @@ func (s *seeder) cloneFiles(ctx context.Context, files []seedFile, probed *atomi
 	return run.cloned, run.stopper.err
 }
 
-// createDirs creates the directory of every batch in root. It runs serially,
-// so that two workers never race to create the same parent. Git asks mkdir(2)
-// for the same mode and lets the umask apply.
-func createDirs(ctx context.Context, root *os.Root, batches []batch) error {
+// createDirs creates the directory of every batch with mkdirAll, serially. Git
+// asks mkdir(2) for the same mode and lets the umask apply.
+func createDirs(ctx context.Context, batches []batch, mkdirAll func(rel string) error) error {
 	for _, work := range batches {
 		if ctx.Err() != nil {
 			return fmt.Errorf("seeding canceled: %w", context.Cause(ctx))
 		}
 
-		err := root.MkdirAll(work.dir, permDir)
+		err := mkdirAll(work.dir)
 		if err != nil {
 			return fmt.Errorf("create directory: %w", err)
 		}
@@ -164,7 +214,7 @@ func (r *cloneRun) cloneBatch(ctx context.Context, work batch) {
 		return
 	}
 
-	srcDir, err := r.srcRoot.Open(work.dir)
+	srcDir, err := r.srcDirs.openDir(work.dir)
 	if err != nil {
 		// The directory changed since the listing. Git writes its files.
 		return
@@ -172,7 +222,7 @@ func (r *cloneRun) cloneBatch(ctx context.Context, work batch) {
 
 	defer func() { _ = srcDir.Close() }()
 
-	dstDir, err := r.dstRoot.Open(work.dir)
+	dstDir, err := r.dstDirs.openDir(work.dir)
 	if err != nil {
 		r.stopper.stop(fmt.Errorf("open directory: %w", err))
 

@@ -2,8 +2,9 @@
 // copy-on-write primitive.
 //
 // The API takes open directory handles and a single name rather than paths.
-// The caller opens each directory once, through an [os.Root] on the worktree,
-// so every clone is one syscall on a name that can't leave that directory.
+// The caller opens each directory once, so that no symlink leads out of the
+// worktree, and every clone is one syscall on a name that can't leave that
+// directory.
 //
 // A clone never degrades to a copy. When the filesystem can't share blocks,
 // the call fails and [IsUnsupported] reports whether that is the reason. A
