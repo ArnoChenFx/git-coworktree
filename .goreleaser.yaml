@@ -1,0 +1,39 @@
+# Builds the release binaries when a vX.Y.Z tag is pushed; see
+# .github/workflows/release.yml.
+version: 2
+
+project_name: git-coworktree
+
+builds:
+  - env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - formats: [tar.gz]
+
+# The release workflow sets ATTESTED when its attest step runs, so only an
+# attested release tells users how to verify it.
+release:
+  footer: |
+    {{- if eq (index .Env "ATTESTED") "true" }}
+    ## Verify a download
+
+    Each archive has a build provenance attestation. To check that an archive was built in this repository, run:
+
+    ```sh
+    gh attestation verify git-coworktree_{{ .Version }}_<os>_<arch>.tar.gz -R dwisiswant0/git-coworktree
+    ```
+
+    `<os>` is `darwin` or `linux`, and `<arch>` is `amd64` or `arm64`.
+    {{- end }}

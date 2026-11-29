@@ -1,0 +1,48 @@
+name: release
+
+# A pushed vX.Y.Z tag builds the binaries that .goreleaser.yaml describes,
+# publishes them with checksums as that tag's GitHub release, and attests them.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub release and upload its assets
+      id-token: write # mint the OIDC token for the Sigstore signing certificate
+      attestations: write # store the build provenance attestations
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # GoReleaser writes the changelog from the history since the last tag.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: projectdiscovery/actions/setup/go@47b456131d66f02fd611e362f5beccce634012bc # v1.30.0
+        with:
+          go-version-file: go.mod
+          # A cache restored from a CI run on base could carry anything that run
+          # wrote into the attested binaries.
+          cache: false
+      - uses: projectdiscovery/actions/goreleaser@47b456131d66f02fd611e362f5beccce634012bc # v1.30.0
+        with:
+          release: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Tells .goreleaser.yaml whether the attest step below runs, so that
+          # the release notes describe verification only when there is one.
+          ATTESTED: ${{ !github.event.repository.private }}
+      # The goreleaser action runs in this job's workspace, so its dist/ holds
+      # the released files. Attest every archive and the checksums file, so a
+      # download can be checked with "gh attestation verify". Attestations need
+      # a public repository on this plan, so a private one skips the step.
+      - if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/git-coworktree_*.tar.gz
+            dist/git-coworktree_*_checksums.txt

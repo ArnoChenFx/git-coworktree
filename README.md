@@ -8,7 +8,9 @@
 go install go.dw1.io/git-coworktree@latest
 ```
 
-Git runs any `git-<name>` program on `PATH` as `git <name>`, so `$(go env GOPATH)/bin` must be on `PATH`.
+Prebuilt binaries are on the [Releases](https://github.com/dwisiswant0/git-coworktree/releases) page.
+
+Git runs any `git-<name>` program on `PATH` as `git <name>`, so `$(go env GOPATH)/bin`, or the directory you put a prebuilt `git-coworktree` in, must be on `PATH`.
 
 Copy-on-write needs git 2.36 or later, and macOS (APFS) or a Linux filesystem with reflink support, such as btrfs or XFS. Elsewhere, Windows included, `add` runs plain `git worktree add`.
 
@@ -48,6 +50,25 @@ config/local.json
 ## Coding agents
 
 The binary knows nothing about any agent. [`contrib/`](contrib/) has thin adapter scripts that map an agent's worktree hooks onto `git coworktree`.
+
+### Install with an agent
+
+Paste this into a coding agent to install git-coworktree:
+
+```text
+Install git-coworktree, a copy-on-write drop-in for git worktree:
+https://github.com/dwisiswant0/git-coworktree
+
+1. If Go is installed, run `go install go.dw1.io/git-coworktree@latest`.
+   Otherwise, download the archive that matches this machine from
+   https://github.com/dwisiswant0/git-coworktree/releases, check it as its
+   release notes describe, and extract `git-coworktree` into a directory.
+2. Make sure the directory that holds `git-coworktree` is on PATH.
+3. In this repository, check that `git coworktree list` prints the same as
+   `git worktree list`.
+
+Don't change any git config or hooks. Tell me where you installed it.
+```
 
 ### `AGENTS.md`
 
