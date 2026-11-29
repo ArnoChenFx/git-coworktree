@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-var errIncludeUnavailable = errors.New("include is not available on Windows")
+var errIncludeUnsupported = errors.New("include is not supported on Windows")
 
 // readUmask returns 0: Windows has no umask, and nothing here uses one.
 func readUmask() os.FileMode {
@@ -22,7 +22,7 @@ func readUmask() os.FileMode {
 // own.
 func dispatch(runner git, args []string, _ os.FileMode) error {
 	if len(args) > 0 && args[0] == subInclude {
-		return errIncludeUnavailable
+		return errIncludeUnsupported
 	}
 
 	return execWorktree(runner, args)

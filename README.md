@@ -43,7 +43,7 @@ config/local.json
 
 `add` applies `.worktreeinclude` only when it doesn't pass through to git. On Windows it always passes through, so it never applies `.worktreeinclude`.
 
-`git coworktree include <path>` applies the source's `.worktreeinclude` to a worktree that already exists, such as one made by plain `git worktree add`. It's the one subcommand that `git worktree` doesn't have. A second run places only the entries that are still missing, which also finishes an interrupted one. `include` isn't available on Windows: it prints an error and exits with status 1.
+`git coworktree include <path>` applies the source's `.worktreeinclude` to a worktree that already exists, such as one made by plain `git worktree add`. It's the one subcommand that `git worktree` doesn't have. A second run places only the entries that are still missing, which also finishes an interrupted one. `include` isn't supported on Windows: it prints an error and exits with status 1.
 
 ## Coding agents
 

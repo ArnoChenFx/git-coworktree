@@ -178,14 +178,14 @@ func TestAdd(t *testing.T) {
 	}
 }
 
-func TestIncludeUnavailable(t *testing.T) {
+func TestIncludeUnsupported(t *testing.T) {
 	t.Parallel()
 
 	repo := newRepo(t)
 
 	got := gitIn(t, repo, "coworktree", "include")
 	if got.code != 1 || got.stdout != "" ||
-		strings.TrimSpace(got.stderr) != "git-coworktree: include is not available on Windows" {
+		strings.TrimSpace(got.stderr) != "git-coworktree: include is not supported on Windows" {
 		t.Errorf("git coworktree include: %+v", got)
 	}
 }

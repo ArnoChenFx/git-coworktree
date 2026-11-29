@@ -3,9 +3,9 @@
 Three POSIX `sh` scripts that map Claude Code's worktree hooks onto
 `git coworktree add` and `git worktree remove`, so worktrees that Claude Code
 creates share disk blocks with the repo. The binary knows nothing about Claude
-Code; everything agent-specific is here. The scripts aren't for Windows: Claude
-Code's built-in worktrees apply `.worktreeinclude` there, and `git coworktree`
-doesn't.
+Code; everything agent-specific is here. The scripts aren't supported on
+Windows: Claude Code's built-in worktrees apply `.worktreeinclude` there, and
+`git coworktree` doesn't.
 
 - `worktree-create.sh` is the `WorktreeCreate` hook.
 - `worktree-remove.sh` is the `WorktreeRemove` hook.
