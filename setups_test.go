@@ -515,6 +515,22 @@ func withIndexHook(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) 
 	}
 }
 
+// withLockRemovingHook returns a setup that runs setup, then installs a
+// post-index-change hook in "repo" that deletes the "locked" file of the admin
+// directory of the worktree whose index changed. The index of the new worktree
+// changes while "add" still holds its "initializing" lock, so the lock is gone
+// before "add" releases it. Other repositories have no such file, so the hook
+// does nothing for them.
+func withLockRemovingHook(setup func(*testing.T, *sandbox)) func(*testing.T, *sandbox) {
+	return func(t *testing.T, sbx *sandbox) {
+		t.Helper()
+
+		setup(t, sbx)
+		installHook(t, sbx, "repo/.git/hooks/post-index-change",
+			"#!/bin/sh\nrm -f \"$(git rev-parse --absolute-git-dir)/locked\"\n")
+	}
+}
+
 // withConfigHook returns a setup that runs setup, then defines a post-index-change
 // hook in the configuration, where git 2.54 and later reads it. An older git ignores
 // the settings.

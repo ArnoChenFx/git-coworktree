@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -418,10 +419,7 @@ func (o *addOpts) create(runner git, umask os.FileMode) error {
 	ctx = context.Background()
 
 	if o.ownsLock() {
-		_, err = runner.query(ctx, cmdWorktree, "unlock", created.path)
-		if err != nil {
-			return err
-		}
+		unlockNew(ctx, runner, created.path)
 	}
 
 	// The signal handler is off by now, so a signal here leaves the worktree, as
@@ -444,6 +442,27 @@ func (o *addOpts) create(runner git, umask os.FileMode) error {
 	}
 
 	return hooks.run(ctx, hookArgs...)
+}
+
+// unlockNew removes the "initializing" lock of the worktree at path. Like git
+// (builtin/worktree.c:565-570), it goes on when it can't: a hook can delete the
+// lock file before this runs, which git ignores silently, and any other failure
+// is a warning. Neither changes the exit status.
+func unlockNew(ctx context.Context, runner git, path string) {
+	_, unlockErr := runner.query(ctx, cmdWorktree, "unlock", path)
+	if unlockErr == nil {
+		return
+	}
+
+	admin, err := adminDir(ctx, runner.inWorktree(path))
+	if err == nil {
+		_, err = os.Lstat(filepath.Join(admin, "locked"))
+		if errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+	}
+
+	fmt.Fprintln(os.Stderr, "warning: could not unlock the new worktree:", unlockErr)
 }
 
 // hooksDirOverride reports the hooks directory of the repository the command
@@ -671,14 +690,12 @@ func removeJunk(runner git, path string, throughLink bool) error {
 	ctx := context.Background()
 	inside := runner.inWorktree(path)
 
-	out, err := inside.query(ctx, "rev-parse", "--absolute-git-dir")
+	admin, err := adminDir(ctx, inside)
 	if err != nil {
 		return err
 	}
 
-	admin := strings.TrimSpace(string(out))
-
-	out, err = inside.query(ctx, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	out, err := inside.query(ctx, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return err
 	}
@@ -703,6 +720,16 @@ func removeJunk(runner git, path string, throughLink bool) error {
 	}
 
 	return nil
+}
+
+// adminDir returns the admin directory of the worktree that inside runs in.
+func adminDir(ctx context.Context, inside git) (string, error) {
+	out, err := inside.query(ctx, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(string(out)), nil
 }
 
 // removeEntries empties the directory dir and keeps it.

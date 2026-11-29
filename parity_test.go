@@ -84,6 +84,11 @@ func lockScenarios() []scenario {
 		addScenario("lock with an empty reason", setupBasic, "--lock", "--reason=", "../w"),
 		addScenario("no-lock after lock", setupBasic, "--lock", "--no-lock", "../w"),
 		addScenario("reason without lock", setupBasic, "--reason", "because", "../w"),
+
+		// The lock is gone before add releases it. Git says nothing, goes on to the
+		// post-checkout hook, and leaves nothing locked.
+		addScenario("lock removed by a hook", withHook(withLockRemovingHook(setupBasic), 0), "../w"),
+		addScenario("lock removed by a hook, failing post-checkout", withHook(withLockRemovingHook(setupBasic), 3), "../w"),
 	}
 }
 
