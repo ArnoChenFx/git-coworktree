@@ -70,6 +70,8 @@ func runTests(m *testing.M) int {
 		return 1
 	}
 
+	defer func() { _ = os.RemoveAll(dir) }()
+
 	//nolint:gosec // The arguments are constants and a directory this test created.
 	build := exec.CommandContext(context.Background(), "go", "build", "-o", filepath.Join(dir, "git-coworktree"), ".")
 	build.Stdout = os.Stdout
@@ -89,10 +91,7 @@ func runTests(m *testing.M) int {
 		return 1
 	}
 
-	code := m.Run()
-	_ = os.RemoveAll(dir)
-
-	return code
+	return m.Run()
 }
 
 // TestMainResolvesGitFromExecPath checks that $GIT_EXEC_PATH/git wins over
