@@ -10,7 +10,7 @@ go install go.dw1.io/git-coworktree@latest
 
 Git runs any `git-<name>` program on `PATH` as `git <name>`, so `$(go env GOPATH)/bin` must be on `PATH`.
 
-Copy-on-write needs git 2.36 or later, and macOS (APFS) or a Linux filesystem with reflink support, such as btrfs or XFS. Elsewhere, `add` runs plain `git worktree add`.
+Copy-on-write needs git 2.36 or later, and macOS (APFS) or a Linux filesystem with reflink support, such as btrfs or XFS. Elsewhere, Windows included, `add` runs plain `git worktree add`.
 
 ## Usage
 
@@ -41,9 +41,9 @@ config/local.json
 - An entry appears under its real name only once it's complete, so an interrupted run leaves no partial entry.
 - A failure prints one `warning:` line and keeps the new worktree.
 
-`add` applies `.worktreeinclude` only when it doesn't pass through to git.
+`add` applies `.worktreeinclude` only when it doesn't pass through to git. On Windows it always passes through, so it never applies `.worktreeinclude`.
 
-`git coworktree include <path>` applies the source's `.worktreeinclude` to a worktree that already exists, such as one made by plain `git worktree add`. It's the one subcommand that `git worktree` doesn't have. A second run places only the entries that are still missing, which also finishes an interrupted one.
+`git coworktree include <path>` applies the source's `.worktreeinclude` to a worktree that already exists, such as one made by plain `git worktree add`. It's the one subcommand that `git worktree` doesn't have. A second run places only the entries that are still missing, which also finishes an interrupted one. `include` isn't available on Windows: it prints an error and exits with status 1.
 
 ## Coding agents
 
@@ -130,6 +130,8 @@ On Linux, I measured the same way on XFS with `reflink=1`, at the same commits, 
 On XFS, `add` takes 1.15 to 1.4 times as long as native on next.js and rust, and less on linux. Linux can't clone a whole directory, so each file gets a clone of its own, and native `add` writes next.js and rust in 1.0 to 1.6 s on this runner.
 
 ## Differences from `git worktree add`
+
+On Windows, `add` is native `add`, so none of these differences apply.
 
 - `add` can take more or less time than native `add`; see [Disk and time](#disk-and-time).
 - The `post-checkout` hook runs through `git hook run`. It sees `GIT_DIR`, set to the new worktree's admin directory, which native `add` unsets, and an empty `GIT_PREFIX` where native `add` passes the subdirectory you ran it from. When `core.hooksPath` is relative, `add` passes the hooks directory that git would use with `-c`, so the hook also sees it in `GIT_CONFIG_PARAMETERS`.

@@ -1,4 +1,4 @@
-//go:build !(darwin || linux || freebsd || netbsd)
+//go:build !(darwin || linux || freebsd || netbsd) && !windows
 
 package main_test
 

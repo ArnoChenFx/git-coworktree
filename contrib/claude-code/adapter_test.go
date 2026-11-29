@@ -1,3 +1,5 @@
+//go:build !windows
+
 // Package claudecode_test runs the Claude Code adapter scripts against real
 // repositories, with the git-coworktree binary built from this module.
 package claudecode_test

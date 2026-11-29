@@ -8,6 +8,7 @@
 |---|---|---|
 | macOS | Nothing, if `TMPDIR` is on APFS | File and directory clones |
 | Linux | Loop mounts, set up below | File clones on XFS and btrfs, "unsupported" on ext4 and tmpfs |
+| Windows | Nothing | "Unsupported" for every clone |
 
 Run them with:
 
