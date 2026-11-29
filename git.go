@@ -69,11 +69,42 @@ func (g git) forHook(abs string) git {
 	return g
 }
 
-// at returns a git that runs in dir and keeps g's environment.
+// at returns a git that runs in dir and keeps g's environment. A relative
+// GIT_DIR or GIT_WORK_TREE names a path from g's working directory, and would
+// name another one from dir, so at makes it absolute first.
 func (g git) at(dir string) git {
+	env, changed := absoluteRepoPaths(g.environ(), g.dir)
+	if changed {
+		g.env = env
+	}
+
 	g.dir = dir
 
 	return g
+}
+
+// absoluteRepoPaths returns environ with relative values of GIT_DIR and
+// GIT_WORK_TREE joined to base, or to this process's working directory when base
+// is empty, and reports whether it changed one.
+func absoluteRepoPaths(environ []string, base string) ([]string, bool) {
+	env := slices.Clone(environ)
+	changed := false
+
+	for num, kv := range env {
+		key, value, _ := strings.Cut(kv, "=")
+		if key != "GIT_DIR" && key != "GIT_WORK_TREE" || value == "" || filepath.IsAbs(value) {
+			continue
+		}
+
+		abs, err := filepath.Abs(filepath.Join(base, value))
+		if err != nil {
+			continue
+		}
+
+		env[num], changed = key+"="+abs, true
+	}
+
+	return env, changed
 }
 
 // inWorktree returns a git that targets the worktree at abs, an absolute path.

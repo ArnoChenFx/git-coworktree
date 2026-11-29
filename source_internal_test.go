@@ -97,6 +97,42 @@ func TestSelectSourceTopLevelKeepsUserEnv(t *testing.T) {
 	}
 }
 
+func TestSelectSourceTopLevelKeepsARelativeGitDir(t *testing.T) {
+	t.Parallel()
+
+	repo := t.TempDir()
+	sub := filepath.Join(repo, "sub")
+
+	err := os.Mkdir(sub, 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = inherit().query(t.Context(), "init", "-q", repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The user runs in sub, with paths that are relative to sub. The source's
+	// commands run in the toplevel and must still find the same repository.
+	user := git{bin: gitBin, dir: sub, env: append(os.Environ(), "GIT_DIR=../.git", "GIT_WORK_TREE=..")}
+
+	src, ok := selectSource(user, repo, nil, worktree{path: "", head: "", bare: false, prunable: false})
+	if !ok {
+		t.Fatal("no source for a toplevel")
+	}
+
+	out, err := src.git.query(t.Context(), "rev-parse", "--absolute-git-dir", "--show-toplevel")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(got) != 2 || !sameDir(got[0], filepath.Join(repo, ".git")) || !sameDir(got[1], repo) {
+		t.Errorf("the source's git finds %q, want %s/.git and %s", got, repo, repo)
+	}
+}
+
 func TestSelectSourceFallbackOverridesUserEnv(t *testing.T) {
 	t.Parallel()
 
