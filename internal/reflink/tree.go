@@ -126,7 +126,7 @@ func (w *walker) node(srcDir, dstDir int, name, dstName, rel string) error {
 	case unix.S_IFDIR:
 		return w.dir(srcDir, dstDir, &stat, name, dstName, rel)
 	case unix.S_IFREG:
-		return w.file(srcDir, dstDir, &stat, name, dstName, rel)
+		return w.file(srcDir, dstDir, name, dstName, rel)
 	case unix.S_IFLNK:
 		return w.symlink(srcDir, dstDir, &stat, name, dstName, rel)
 	default:
@@ -186,7 +186,7 @@ func (w *walker) dir(srcDir, dstDir int, stat *unix.Stat_t, name, dstName, rel s
 	return setTimes(dstDir, dstName, stat, rel)
 }
 
-func (w *walker) file(srcDir, dstDir int, stat *unix.Stat_t, name, dstName, rel string) error {
+func (w *walker) file(srcDir, dstDir int, name, dstName, rel string) error {
 	// O_NONBLOCK keeps open(2) from waiting on a FIFO that replaced the file.
 	srcFD, err := unix.Openat(srcDir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -224,7 +224,9 @@ func (w *walker) file(srcDir, dstDir int, stat *unix.Stat_t, name, dstName, rel 
 
 	dst := os.NewFile(uintptr(dstFD), dstName)
 
-	err = w.fill(dst, src, stat, rel)
+	// The mode and the times come from the file that was opened, which is the
+	// one the data comes from, even if the name was swapped after node's stat.
+	err = w.fill(dst, src, &now, rel)
 
 	// A failed close can mean the filesystem lost the data.
 	closeErr := dst.Close()
@@ -237,7 +239,7 @@ func (w *walker) file(srcDir, dstDir int, stat *unix.Stat_t, name, dstName, rel 
 	}
 
 	// The times wait for the close, which can write data back and touch them.
-	return setTimes(dstDir, dstName, stat, rel)
+	return setTimes(dstDir, dstName, &now, rel)
 }
 
 // fill gives the new file dst the data, the extended attributes and the mode of
