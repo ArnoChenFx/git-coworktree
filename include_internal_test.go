@@ -749,6 +749,81 @@ func TestIncludeCopiesWhereCloningIsUnsupported(t *testing.T) {
 	}
 }
 
+// readOnly gives dir the mode 0555 that a Go module cache gives its directories,
+// and gives the mode back when the test ends, so that the test's directories can
+// be removed.
+func readOnly(t *testing.T, dir string) {
+	t.Helper()
+
+	err := os.Chmod(dir, 0o555) //nolint:gosec // The read-only mode is what the tests need.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o750) }) //nolint:gosec // The test's own directory.
+}
+
+func TestIncludeRemovesAFailedCopyWithReadOnlyDirectories(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root removes what a mode protects")
+	}
+
+	// The copy gives a directory its source's mode once the directory is full, so
+	// a copy that fails later, as one that runs out of space does, leaves a full
+	// directory that nobody may write.
+	fix := newIncFixture(t, unsupportedClone)
+	fix.inc.copyTree = func(srcParent, dstParent *os.File, srcName, dstName string) (reflink.Report, error) {
+		report, err := reflink.CopyTree(srcParent, dstParent, srcName, dstName)
+		if err != nil {
+			return report, fmt.Errorf("test: %w", err)
+		}
+
+		return report, fmt.Errorf("test: %w", syscall.ENOSPC)
+	}
+
+	incPut(t, fix.srcDir, "cache/mod/go.mod", "module")
+	readOnly(t, filepath.Join(fix.srcDir, "cache", "mod"))
+
+	// If the copy stays, its directory needs its mode back to be removed.
+	leftover := filepath.Join(fix.dstDir, tempName("cache"), "mod")
+
+	t.Cleanup(func() { _ = os.Chmod(leftover, 0o750) }) //nolint:gosec // The test's own directory.
+
+	var total copied
+
+	err := fix.inc.include(fix.trees, trackedPaths{}, "cache/", &total)
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("include = %v, want the copy's error", err)
+	}
+
+	if got := fix.names(t, "."); len(got) != 0 {
+		t.Errorf("target holds %q: the failed copy is left", got)
+	}
+}
+
+func TestIncludeRemovesAReadOnlyLeftover(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root removes what a mode protects")
+	}
+
+	fix := newIncFixture(t, reflink.CloneTree)
+	incPut(t, fix.srcDir, "cache/go.mod", "module")
+
+	// What an earlier run left that couldn't remove its failed copy.
+	incPut(t, fix.dstDir, tempName("cache")+"/mod/go.mod", "stale")
+	readOnly(t, filepath.Join(fix.dstDir, tempName("cache"), "mod"))
+
+	fix.include(t, "cache/")
+
+	if got := fix.names(t, "."); !slices.Equal(got, []string{"cache"}) {
+		t.Errorf("target holds %q, want only the entry", got)
+	}
+}
+
 func TestNoticeCopiesIsSilentWithoutCopies(t *testing.T) {
 	t.Parallel()
 

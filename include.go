@@ -44,6 +44,9 @@ const (
 	tempHashBytes = 8
 
 	skipSpecial = "not a regular file, directory or symlink"
+
+	// ownerRWX lets the owner list, enter and change a directory.
+	ownerRWX os.FileMode = 0o700
 )
 
 var (
@@ -370,7 +373,7 @@ func (inc *includer) place(trees roots, entry string, total *copied) error {
 
 	// After the rename there is nothing to remove. After a failure, or a skip,
 	// this clears what the entry left. If it fails, the next run removes it.
-	defer func() { _ = trees.dst.RemoveAll(tempPath) }()
+	defer func() { _ = removeTree(trees.dst, tempPath) }()
 
 	report, wasCopied, err := inc.write(trees, dirs, tempPath, name, temp)
 	if errors.Is(err, reflink.ErrSpecialFile) {
@@ -418,7 +421,7 @@ func (inc *includer) write(trees roots, dirs parents, tempPath, name, temp strin
 
 	// The failed clone can have left part of the tree, and a copy needs the name
 	// free.
-	err = trees.dst.RemoveAll(tempPath)
+	err = removeTree(trees.dst, tempPath)
 	if err != nil {
 		return reflink.Report{Bytes: 0, Skipped: nil}, false, fmt.Errorf("remove the partial clone: %w", err)
 	}
@@ -487,12 +490,55 @@ func (trees roots) clearLeftover(entry string) error {
 
 	dir, name := splitEntry(entry)
 
-	err := trees.dst.RemoveAll(path.Join(dir, tempName(name)))
+	err := removeTree(trees.dst, path.Join(dir, tempName(name)))
 	if err != nil {
 		return fmt.Errorf("remove a leftover: %w", err)
 	}
 
 	return nil
+}
+
+// removeTree removes rel below root as RemoveAll does, also when a directory in
+// it denies the owner write or search permission. The walk that writes an entry
+// gives each directory its source's mode, such as the 0555 of a Go module cache,
+// once the directory is full, so a walk that fails later leaves directories that
+// RemoveAll can't empty.
+func removeTree(root *os.Root, rel string) error {
+	err := root.RemoveAll(rel)
+	if !errors.Is(err, fs.ErrPermission) {
+		return err //nolint:wrapcheck // The *os.PathError names rel, and callers add the step.
+	}
+
+	allowRemoval(root, rel)
+
+	return root.RemoveAll(rel) //nolint:wrapcheck // As above.
+}
+
+// allowRemoval gives the owner write and search permission on rel and on every
+// directory below it. It changes only what Lstat and the directory listing
+// report as directories, so it follows no symlink. A directory it can't change
+// or list is left for RemoveAll to report.
+func allowRemoval(root *os.Root, rel string) {
+	info, err := root.Lstat(rel)
+	if err != nil || !info.IsDir() {
+		return
+	}
+
+	err = root.Chmod(rel, info.Mode().Perm()|ownerRWX)
+	if err != nil {
+		return
+	}
+
+	entries, err := fs.ReadDir(root.FS(), rel)
+	if err != nil {
+		return
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() {
+			allowRemoval(root, path.Join(rel, entry.Name()))
+		}
+	}
 }
 
 // ancestors yields the directories above entry, shortest first, in the form
