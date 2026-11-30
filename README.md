@@ -14,6 +14,27 @@ Git runs any `git-<name>` program on `PATH` as `git <name>`, so `$(go env GOPATH
 
 Copy-on-write needs git 2.36 or later, and macOS (APFS) or a Linux filesystem with reflink support, such as btrfs or XFS. Elsewhere, Windows included, `add` runs plain `git worktree add`.
 
+### With a coding agent
+
+Paste this into a coding agent to install git-coworktree:
+
+```text
+Install git-coworktree, a copy-on-write drop-in for git worktree:
+https://github.com/dwisiswant0/git-coworktree
+
+1. If Go is installed, run `go install go.dw1.io/git-coworktree@latest`.
+   Otherwise, download the archive that matches this machine from
+   https://github.com/dwisiswant0/git-coworktree/releases, check it as its
+   release notes describe, and extract `git-coworktree` into a directory.
+2. Make sure the directory that holds `git-coworktree` is on PATH.
+3. In this repository, check that `git coworktree list` prints the same as
+   `git worktree list`.
+
+Don't change any git config or hooks. Tell me where you installed it.
+```
+
+Optionally, also set up the agent's worktree hooks, so that the worktrees it creates on its own go through `git coworktree` too; see [Coding agents](#coding-agents).
+
 ## Usage
 
 Use it as you'd use `git worktree`:
@@ -47,28 +68,18 @@ config/local.json
 
 `git coworktree include <path>` applies the source's `.worktreeinclude` to a worktree that already exists, such as one made by plain `git worktree add`. It's the one subcommand that `git worktree` doesn't have. A second run places only the entries that are still missing, which also finishes an interrupted one. `include` isn't supported on Windows: it prints an error and exits with status 1.
 
+## Configuration
+
+`coworktree.patchIndex` is git-coworktree's only setting. It's `true` by default, and `false` makes `add` record the clones with `git update-index --really-refresh` instead of writing the index itself; [Recording the clones](#recording-the-clones) explains the difference. Set it in a git config file, or for one run with `git -c coworktree.patchIndex=false coworktree add`.
+
+Some of git's own settings make `add` clone less, and git writes the rest as usual:
+
+- Sparse checkout, `core.autocrlf=true` and `core.eol=crlf` turn cloning off for the whole worktree.
+- A file that the source marks assume-unchanged or skip-worktree isn't cloned. Under `core.ignoreStat`, git marks every file it checks out as assume-unchanged, so a source checked out that way gets almost nothing cloned.
+
 ## Coding agents
 
 The binary knows nothing about any agent. [`contrib/`](contrib/) has thin adapter scripts that map an agent's worktree hooks onto `git coworktree`.
-
-### Install with an agent
-
-Paste this into a coding agent to install git-coworktree:
-
-```text
-Install git-coworktree, a copy-on-write drop-in for git worktree:
-https://github.com/dwisiswant0/git-coworktree
-
-1. If Go is installed, run `go install go.dw1.io/git-coworktree@latest`.
-   Otherwise, download the archive that matches this machine from
-   https://github.com/dwisiswant0/git-coworktree/releases, check it as its
-   release notes describe, and extract `git-coworktree` into a directory.
-2. Make sure the directory that holds `git-coworktree` is on PATH.
-3. In this repository, check that `git coworktree list` prints the same as
-   `git worktree list`.
-
-Don't change any git config or hooks. Tell me where you installed it.
-```
 
 ### `AGENTS.md`
 
@@ -84,6 +95,15 @@ To have agents use it, add this to the repository's `AGENTS.md`:
   lists, such as `.env`, in the new worktree. Don't copy them by hand.
 - For a worktree made another way, run `git coworktree include <path>` to
   place them.
+
+Don't create a worktree:
+
+- for a question, a one-file fix, or anything that finishes within the
+  current task; work in the current checkout;
+- to check out a branch that another worktree already has; create a new
+  branch, or use `--detach`, and never `--force`;
+- when the disk is nearly full; on a filesystem without copy-on-write, each
+  worktree and its `.worktreeinclude` entries cost their full size.
 ```
 
 ## How `add` saves disk
