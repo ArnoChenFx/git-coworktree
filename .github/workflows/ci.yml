@@ -1,9 +1,18 @@
 name: ci
 
+# Only changes to the Go code or the module files start CI.
 on:
   push:
     branches: [base]
+    paths:
+      - '**.go'
+      - go.mod
+      - go.sum
   pull_request:
+    paths:
+      - '**.go'
+      - go.mod
+      - go.sum
 
 permissions:
   contents: read
