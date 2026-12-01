@@ -59,13 +59,16 @@ func patchTarget(ctx context.Context, dst git) string {
 	return strings.TrimSpace(string(index))
 }
 
-// record makes the new worktree's index describe the clones, so that "reset
-// --hard" leaves them alone. The first choice is to patch the index that read-tree
-// wrote (patchIndex). If that doesn't apply, git's refresh does it. If it wrote
-// the index and a check failed, the index is read from the tree first, because
-// the file can't be trusted. Neither fallback prints anything: the refresh
-// child is what shows it.
-func (s *seeder) record(ctx context.Context, oid string, cfg seedConfig, cloned []string) error {
+// record makes the new worktree's index describe the clones, whose paths cloned
+// holds, so that "reset --hard" leaves them alone. The first choice is to patch
+// the index that read-tree wrote (patchIndex). If that doesn't apply, git's
+// refresh records them, after removeMismatchedClones has removed every file of
+// files that the refresh would wrongly take for checkout's, where clones copy
+// metadata that the refresh doesn't look at (clonesCopyMetadata). If the patch
+// wrote the index and a check failed, the index is read from the tree first,
+// because the file can't be trusted. Neither fallback prints anything: the
+// refresh child is what shows it.
+func (s *seeder) record(ctx context.Context, oid string, cfg seedConfig, files []seedFile, cloned []string) error {
 	if cfg.index != "" {
 		s.outcome = s.patchIndex(ctx, oid, cfg, cloned)
 
@@ -78,6 +81,13 @@ func (s *seeder) record(ctx context.Context, oid string, cfg seedConfig, cloned 
 		}
 
 		err := s.resetIndexAfter(ctx, oid, s.outcome)
+		if err != nil {
+			return err
+		}
+	}
+
+	if clonesCopyMetadata {
+		err := s.removeMismatchedClones(ctx, files)
 		if err != nil {
 			return err
 		}
@@ -149,7 +159,7 @@ func (s *seeder) patchIndex(ctx context.Context, oid string, cfg seedConfig, clo
 		return skipped(err)
 	}
 
-	targets, entries := parsed.targets(cloned)
+	targets, entries := parsed.targets(cloned, s.umask)
 
 	dirs, err := newOpener(s.dst.dir)
 	if err != nil {
@@ -176,8 +186,9 @@ func (s *seeder) patchIndex(ctx context.Context, oid string, cfg seedConfig, clo
 }
 
 // targets returns the files of cloned that the index has as plain regular files,
-// in the index's order, and the number of each one's entry.
-func (ix *index) targets(cloned []string) ([]verifyTarget, []int) {
+// in the index's order, and the number of each one's entry. Each gets the
+// permission bits that checkout creates its file with under umask.
+func (ix *index) targets(cloned []string, umask os.FileMode) ([]verifyTarget, []int) {
 	want := make(map[string]struct{}, len(cloned))
 	for _, rel := range cloned {
 		want[rel] = struct{}{}
@@ -188,7 +199,9 @@ func (ix *index) targets(cloned []string) ([]verifyTarget, []int) {
 
 	for i, e := range ix.entries {
 		if _, ok := want[string(e.name)]; ok && e.patchable() {
-			targets = append(targets, verifyTarget{path: string(e.name), oid: e.oid})
+			// Checkout decides by the owner's exec bit.
+			perm := checkoutPerm(e.mode&0o100 != 0) &^ umask
+			targets = append(targets, verifyTarget{path: string(e.name), oid: e.oid, perm: perm})
 			entries = append(entries, i)
 		}
 	}

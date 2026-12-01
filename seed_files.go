@@ -263,7 +263,7 @@ func (r *cloneRun) cloneFile(srcDir, dstDir *os.File, file seedFile) (bool, erro
 	name := path.Base(file.path)
 	want := file.perm() &^ r.umask
 
-	src := openCloneSource(srcDir, name, file.size, want)
+	src := openCheckoutFile(srcDir, name, file.size, want)
 	if src == nil {
 		return false, nil
 	}
@@ -286,29 +286,137 @@ func (r *cloneRun) cloneFile(srcDir, dstDir *os.File, file seedFile) (bool, erro
 	return keepClone(dstDir, name, file.size, want)
 }
 
-// openCloneSource opens the source file name in dir if it can be cloned, and
-// returns nil otherwise. It must be a regular file (never a symlink: the
-// open fails on one) that has the blob's size and what git would give it in
-// mode, BSD flags and extended attributes, because a clone copies all of them.
-func openCloneSource(dir *os.File, name string, size int64, want os.FileMode) *os.File {
-	// O_NONBLOCK keeps open(2) from waiting on a FIFO that replaced the file.
-	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+// openFlags opens a file to check it: the open fails on a symlink
+// (O_NOFOLLOW), and O_NONBLOCK keeps it from waiting on a FIFO that replaced the
+// file.
+const openFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
 
-	srcFD, err := unix.Openat(int(dir.Fd()), name, flags, 0)
+// openCheckoutFile opens the file name in dir if it is the file that git's
+// checkout would create for the blob (isCheckoutFile), and returns nil
+// otherwise.
+func openCheckoutFile(dir *os.File, name string, size int64, want os.FileMode) *os.File {
+	fileFD, err := unix.Openat(int(dir.Fd()), name, openFlags, 0)
 	if err != nil {
 		return nil
 	}
 
-	var stat unix.Stat_t
-
-	err = unix.Fstat(srcFD, &stat)
-	if err != nil || !matchesCheckout(&stat, size, want) || !xattrsCloneSafe(srcFD) {
-		_ = unix.Close(srcFD)
+	if !isCheckoutFile(fileFD, size, want) {
+		_ = unix.Close(fileFD)
 
 		return nil
 	}
 
-	return os.NewFile(uintptr(srcFD), name)
+	return os.NewFile(uintptr(fileFD), name)
+}
+
+// isCheckoutFile reports whether the open file fileFD is the file that git's
+// checkout would create for a blob of size bytes: a regular file of that size
+// with what git would give it in mode, BSD flags and extended attributes. A
+// clone copies all of them, so a source must pass before it is cloned, and a
+// clone before git's refresh records it (removeMismatchedClones).
+func isCheckoutFile(fileFD int, size int64, want os.FileMode) bool {
+	var stat unix.Stat_t
+
+	return unix.Fstat(fileFD, &stat) == nil && matchesCheckout(&stat, size, want) && xattrsCloneSafe(fileFD)
+}
+
+// removeMismatchedClones removes every file of files from the new worktree that
+// isn't the file git's checkout would create, with workers goroutines. It runs
+// before git's refresh records the clones, because the refresh takes a file as
+// up to date from its content and stat, and doesn't look at its extended
+// attributes, BSD flags or permission bits other than the exec bit. A directory
+// clone copies all of these from its source, and only the size, mode and flags
+// were checked before it was made.
+//
+// It checks every eligible file, and not only the clones that seeding kept: a
+// directory clone that failed its check and couldn't be removed leaves files
+// behind too. A file that was never cloned is absent, which passes.
+//
+// An error means that a file that doesn't match may remain, so the caller must
+// not run the refresh.
+func (s *seeder) removeMismatchedClones(ctx context.Context, files []seedFile) error {
+	dirs, err := newOpener(s.dst.dir)
+	if err != nil {
+		return fmt.Errorf("open the new worktree: %w", err)
+	}
+
+	defer dirs.close()
+
+	var stop stopper
+
+	jobs := make(chan batch)
+
+	var pool sync.WaitGroup
+
+	for range s.workers {
+		pool.Go(func() {
+			for work := range jobs {
+				err := removeMismatchedBatch(dirs, work, s.umask)
+				if err != nil {
+					stop.stop(err)
+				}
+			}
+		})
+	}
+
+	for _, work := range groupByDir(files) {
+		if stop.stopped.Load() || ctx.Err() != nil {
+			break
+		}
+
+		jobs <- work
+	}
+
+	close(jobs)
+	pool.Wait()
+
+	if ctx.Err() != nil {
+		return fmt.Errorf("seeding canceled: %w", context.Cause(ctx))
+	}
+
+	return stop.err
+}
+
+// removeMismatchedBatch removes every file of one directory's batch that isn't
+// the file git's checkout would create. A file that is absent needs nothing.
+func removeMismatchedBatch(dirs dirOpener, work batch, umask os.FileMode) error {
+	dir, err := dirs.openDir(work.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("open directory: %w", err)
+	}
+
+	defer func() { _ = dir.Close() }()
+
+	dirFD := int(dir.Fd())
+
+	for _, file := range work.files {
+		name := path.Base(file.path)
+
+		fileFD, openErr := unix.Openat(dirFD, name, openFlags, 0)
+		if errors.Is(openErr, unix.ENOENT) {
+			continue
+		}
+
+		if openErr == nil {
+			matches := isCheckoutFile(fileFD, file.size, file.perm()&^umask)
+			_ = unix.Close(fileFD)
+
+			if matches {
+				continue
+			}
+		}
+
+		err = unix.Unlinkat(dirFD, name, 0)
+		if err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("remove the clone of %s: %w", file.path, err)
+		}
+	}
+
+	return nil
 }
 
 // keepClone checks the clone that was just made, name in dir, and removes it
@@ -335,15 +443,18 @@ func keepClone(dir *os.File, name string, size int64, want os.FileMode) (bool, e
 }
 
 // matchesCheckout reports whether stat describes the file that git's checkout
-// creates for a blob of the given size: a regular file with exactly the
-// permission bits want, no setuid, setgid or sticky bit, and no BSD flags.
+// creates for a blob of the given size: hasCheckoutMode, and that size.
 func matchesCheckout(stat *unix.Stat_t, size int64, want os.FileMode) bool {
+	return stat.Size == size && hasCheckoutMode(stat, want)
+}
+
+// hasCheckoutMode reports whether stat describes a regular file with exactly the
+// permission bits want, no setuid, setgid or sticky bit, and no BSD flags, as
+// git's checkout creates it.
+func hasCheckoutMode(stat *unix.Stat_t, want os.FileMode) bool {
 	mode := modeBits(stat.Mode)
 
-	return mode&unix.S_IFMT == unix.S_IFREG &&
-		stat.Size == size &&
-		mode&0o7777 == uint32(want) &&
-		!hasBSDFlags(stat)
+	return mode&unix.S_IFMT == unix.S_IFREG && mode&0o7777 == uint32(want) && !hasBSDFlags(stat)
 }
 
 // modeBits widens Stat_t.Mode, whose type differs between platforms.

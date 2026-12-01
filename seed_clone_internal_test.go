@@ -784,7 +784,7 @@ func TestSeedWithWorkers(t *testing.T) {
 	}
 }
 
-// openCase is a call of openCloneSource on a file of openDirFiles.
+// openCase is a call of openCheckoutFile on a file of openDirFiles.
 type openCase struct {
 	name string
 	size int64
@@ -835,7 +835,7 @@ func openDirFiles(t *testing.T, want os.FileMode) string {
 	return dir
 }
 
-func TestOpenCloneSource(t *testing.T) {
+func TestOpenCheckoutFile(t *testing.T) {
 	t.Parallel()
 
 	want := os.FileMode(0o666) &^ umaskOf(t)
@@ -846,13 +846,13 @@ func TestOpenCloneSource(t *testing.T) {
 			t.Parallel()
 
 			// A plain open of the FIFO would block forever.
-			file := openCloneSource(parent, tcase.name, tcase.size, tcase.want)
+			file := openCheckoutFile(parent, tcase.name, tcase.size, tcase.want)
 			if file != nil {
 				_ = file.Close()
 			}
 
 			if (file != nil) != tcase.ok {
-				t.Errorf("openCloneSource opened = %v, want %v", file != nil, tcase.ok)
+				t.Errorf("openCheckoutFile opened = %v, want %v", file != nil, tcase.ok)
 			}
 		})
 	}
@@ -955,6 +955,70 @@ func TestKeepCloneMissing(t *testing.T) {
 	kept, err := keepClone(openDir(t, t.TempDir()), "gone", 1, 0o644)
 	if kept || err != nil {
 		t.Errorf("keepClone of a missing file = %v, %v; want false, nil", kept, err)
+	}
+}
+
+// TestRemoveMismatchedBatch covers the removal before git's refresh: of the
+// clones of 5-byte blobs, only the regular file with checkout's mode and that
+// size stays. A clone that is gone needs nothing.
+func TestRemoveMismatchedBatch(t *testing.T) {
+	t.Parallel()
+
+	umask := umaskOf(t)
+	want := permFile &^ umask
+	dir := t.TempDir()
+
+	put(t, dir, "ok", "12345", want)
+	put(t, dir, "mode", "12345", want^0o020)
+	put(t, dir, "size", "123456", want)
+
+	err := os.Symlink("ok", filepath.Join(dir, "link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = unix.Mkfifo(filepath.Join(dir, "fifo"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stays := map[string]bool{"ok": true, "mode": false, "size": false, "link": false, "fifo": false, "absent": false}
+	files := make([]seedFile, 0, len(stays))
+
+	for name := range stays {
+		files = append(files, seedFile{path: name, size: 5, exec: false})
+	}
+
+	err = removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: files}, umask)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, want := range stays {
+		_, err = os.Lstat(filepath.Join(dir, name))
+		if exists := err == nil; exists != want {
+			t.Errorf("%s exists = %v after removeMismatchedBatch, want %v", name, exists, want)
+		}
+	}
+}
+
+// TestRemoveMismatchedBatchUnremovable covers a clone that is no file and can't be removed
+// as one: the refresh must not run while it is there.
+func TestRemoveMismatchedBatchUnremovable(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	err := os.Mkdir(filepath.Join(dir, "clone"), 0o750)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clone := []seedFile{{path: "clone", size: 5, exec: false}}
+
+	err = removeMismatchedBatch(openRoot(t, dir), batch{dir: ".", files: clone}, 0)
+	if err == nil {
+		t.Error("removeMismatchedBatch of a directory succeeded, want an error")
 	}
 }
 
