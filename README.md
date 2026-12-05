@@ -12,7 +12,7 @@ Prebuilt binaries are on the [Releases](https://github.com/dwisiswant0/git-cowor
 
 Git runs any `git-<name>` program on `PATH` as `git <name>`, so `$(go env GOPATH)/bin`, or the directory you put a prebuilt `git-coworktree` in, must be on `PATH`.
 
-Copy-on-write needs git 2.36 or later, and macOS (APFS) or a Linux filesystem with reflink support, such as btrfs or XFS. Elsewhere, Windows included, `add` runs plain `git worktree add`.
+Copy-on-write needs git 2.36 or later, and a filesystem that can clone files: APFS on macOS, btrfs or XFS on Linux, or ReFS / Dev Drive on Windows (same volume as the source). On volumes without block cloning, such as NTFS, `add` falls back to a regular worktree and copies `.worktreeinclude` entries instead of cloning them.
 
 ### With a coding agent
 
@@ -64,9 +64,9 @@ config/local.json
 - An entry appears under its real name only once it's complete, so an interrupted run leaves no partial entry.
 - A failure prints one `warning:` line and keeps the new worktree.
 
-`add` applies `.worktreeinclude` only when it doesn't pass through to git. On Windows it always passes through, so it never applies `.worktreeinclude`.
+`add` applies `.worktreeinclude` whenever it uses the copy-on-write path. On a volume without block cloning it still places the listed ignored files, by copying them, and prints one `notice:` that copy-on-write was unsupported.
 
-`git coworktree include <path>` applies the source's `.worktreeinclude` to a worktree that already exists, such as one made by plain `git worktree add`. It's the one subcommand that `git worktree` doesn't have. A second run places only the entries that are still missing, which also finishes an interrupted one. `include` isn't supported on Windows: it prints an error and exits with status 1.
+`git coworktree include <path>` applies the source's `.worktreeinclude` to a worktree that already exists, such as one made by plain `git worktree add`. It's the one subcommand that `git worktree` doesn't have. A second run places only the entries that are still missing, which also finishes an interrupted one. Where the volume can't clone, `include` copies instead and prints the same copy notice.
 
 ## Configuration
 
@@ -74,7 +74,7 @@ config/local.json
 
 Some of git's own settings make `add` clone less, and git writes the rest as usual:
 
-- Sparse checkout, `core.autocrlf=true` and `core.eol=crlf` turn cloning off for the whole worktree.
+- Sparse checkout turns cloning off for the whole worktree. Checkout that converts line endings (`core.autocrlf=true` / `core.eol=crlf`) still clones: the source already holds the converted bytes, and verification records working-tree stats without requiring a blob-hash match.
 - A file that the source marks assume-unchanged or skip-worktree isn't cloned. Under `core.ignoreStat`, git marks every file it checks out as assume-unchanged, so a source checked out that way gets almost nothing cloned.
 
 ## Coding agents
@@ -174,12 +174,10 @@ On XFS, `add` takes 1.15 to 1.4 times as long as native on next.js and rust, and
 
 ## Differences from `git worktree add`
 
-On Windows, `add` is native `add`, so none of these differences apply.
-
 - `add` can take more or less time than native `add`; see [Disk and time](#disk-and-time).
 - The `post-checkout` hook runs through `git hook run`. It sees `GIT_DIR`, set to the new worktree's admin directory, which native `add` unsets, and an empty `GIT_PREFIX` where native `add` passes the subdirectory you ran it from. When `core.hooksPath` is relative, `add` passes the hooks directory that git would use with `-c`, so the hook also sees it in `GIT_CONFIG_PARAMETERS`.
 - When `add` can't remove its `initializing` lock, it prints `warning: could not unlock the new worktree:` and git's error, where native `add` prints `unable to unlink '<admin dir>/locked'` and the system's error. Both carry on with the `post-checkout` hook and keep the exit status, and `add` still applies `.worktreeinclude`. A lock that a hook deleted first is no failure in either, and neither prints anything.
-- Native `add` runs the `post-index-change` hook once. `add` runs it twice when it records the clones by patching the index: after `read-tree` puts the commit's entries in the index, and after `reset --hard`, which is the one native `add` also makes. When it falls back to `git update-index --really-refresh`, for example with `coworktree.patchIndex=false`, the refresh adds a third run, and a failed check of the patched index adds a fourth, because the commit is read into the index again. With no file cloned there's nothing to record, so the hook runs twice. When `add` doesn't seed, such as under `core.autocrlf=true`, it runs once. I counted these with a logging hook on git 2.50.1.
+- Native `add` runs the `post-index-change` hook once. `add` runs it twice when it records the clones by patching the index: after `read-tree` puts the commit's entries in the index, and after `reset --hard`, which is the one native `add` also makes. When it falls back to `git update-index --really-refresh`, for example with `coworktree.patchIndex=false`, the refresh adds a third run, and a failed check of the patched index adds a fourth, because the commit is read into the index again. With no file cloned there's nothing to record, so the hook runs twice. When `add` doesn't seed, for example with a sparse checkout, it runs once. When checkout converts line endings (`core.autocrlf=true` / `core.eol=crlf`), seeding still runs: clones keep the source working-tree bytes, and the index records those stats without requiring the blob hash to match. I counted these with a logging hook on git 2.50.1.
 - Like native `add`, a `SIGINT`, `SIGHUP`, `SIGTERM`, `SIGQUIT` or `SIGPIPE` before the checkout finishes removes the new worktree. `add` removes only a worktree that its own `git worktree add` reported making, so a signal that arrives while git creates the worktree takes effect once git has finished. A second signal goes to that git and stops it, for example when a hook hangs; git's own cleanup then removes what it made, and `add` removes nothing. After `SIGQUIT` or `SIGPIPE`, `add` exits with status 128 plus the signal number instead of dying from the signal; a shell reports both the same way. On macOS, a `SIGPIPE` sent with `kill` while files are cloned doesn't stop `add`, because the Go runtime doesn't deliver it.
 - A `SIGKILL` leaves a worktree locked as `initializing`, as it does for native `add`. If a source file was being edited while it was cloned, that worktree can hold the uncommitted content. A signal sent to the whole process group, such as Control+C in a terminal, or a second signal sent to `add`, can leave an empty one in a rare case: when it reaches git just after git made the worktree. `git worktree remove --force --force <path>` removes either.
 - On APFS, two tracked names that differ only in Unicode normalization share one file, and the one left on disk can differ from native.
