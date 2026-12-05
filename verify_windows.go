@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,15 +27,11 @@ func (v *verifier) verifyFile(ctx context.Context, dir *os.File, target verifyTa
 		return none, false
 	}
 
-	if target.skipHash {
-		st, err := statDataOfHandle(file)
-		if err != nil {
+	if target.crlfForm {
+		if !v.crlfFormOK(&ctxReader{ctx: ctx, r: file}, target.size, target.oid) {
 			return none, false
 		}
-		return st, true
-	}
-
-	if !v.hashesToFile(ctx, file, first.Size(), target.oid) {
+	} else if !v.hashesToFile(ctx, file, first.Size(), target.oid) {
 		return none, false
 	}
 
@@ -48,6 +45,17 @@ func (v *verifier) verifyFile(ctx context.Context, dir *os.File, target verifyTa
 		return none, false
 	}
 	return st, true
+}
+
+// removeEntry removes the file name of dir, a CRLF-form clone that failed. A file
+// that is absent is removed already.
+func removeEntry(dir *os.File, name string) error {
+	err := os.Remove(filepath.Join(dir.Name(), name))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", name, err)
+	}
+
+	return nil
 }
 
 func (v *verifier) hashesToFile(ctx context.Context, file *os.File, size int64, want []byte) bool {

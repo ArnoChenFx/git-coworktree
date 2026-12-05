@@ -349,6 +349,35 @@ func setupCRLFSource(t *testing.T, sbx *sandbox) {
 	commitAll(t, sbx, "crlf file")
 }
 
+// setupCRLFCheckout is setupBasic checked out again under core.autocrlf=true, so
+// that its text files hold CRLF while their blobs hold LF, as on a Windows
+// checkout. A new worktree under the same setting writes the same bytes.
+func setupCRLFCheckout(t *testing.T, sbx *sandbox) {
+	t.Helper()
+
+	setupBasic(t, sbx)
+
+	// Reset leaves a file alone when its stat matches the index, so the files that
+	// setupBasic wrote are removed first, and reset writes them under the setting.
+	entries, err := os.ReadDir(sbx.path("repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, entry := range entries {
+		if entry.Name() == ".git" {
+			continue
+		}
+
+		err = os.RemoveAll(sbx.path("repo/" + entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sbx.git(t, "repo", "-c", "core.autocrlf=true", "reset", "-q", "--hard")
+}
+
 // setupIdent commits a file that "ident" expands on checkout. The source holds
 // the unexpanded bytes, and a clone is as large as the blob.
 func setupIdent(t *testing.T, sbx *sandbox) {
