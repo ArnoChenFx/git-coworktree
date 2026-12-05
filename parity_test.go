@@ -219,7 +219,8 @@ func seedScenarios() []scenario {
 			withoutSharing(),
 		addScenario("core.autocrlf=input", setupBasic, "../w").withPre("-c", "core.autocrlf=input").sharing(bigFile, "a.txt"),
 		addScenario("core.autocrlf=true with a CRLF checkout", setupCRLFCheckout, "../w").
-			withPre("-c", "core.autocrlf=true").sharing("a.txt", "dir/b.txt", "bin/run.sh").notSharing(bigFile),
+			withPre("-c", "core.autocrlf=true").
+			sharing(crlfBigFile, "a.txt", "dir/b.txt", "bin/run.sh").notSharing(bigFile),
 		addScenario("core.autocrlf=true with a CRLF checkout at another commit", setupCRLFCheckout, "-d", "../w", "other").
 			withPre("-c", "core.autocrlf=true"),
 		addScenario("core.autocrlf=true with a CRLF checkout, without the patch", setupCRLFCheckout, "../w").

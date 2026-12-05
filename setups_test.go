@@ -24,6 +24,13 @@ const (
 // on any file system.
 const bigFile = "big.dat"
 
+// crlfBigFile is a tracked text file large enough not to be stored inline on
+// btrfs (see bigFile). setupCRLFCheckout checks it out under core.autocrlf=true,
+// so it holds CRLF, and a scenario that expects those clones to share blocks can
+// name it. bigFile has no LF, so it is not the CRLF form of its blob and is left
+// to git under that setting.
+const crlfBigFile = "crlf-big.txt"
+
 // setupBasic creates "repo" with a commit on main, and a branch "other" that
 // differs from it in every way a checkout has to reproduce: modified, added and
 // removed files, flipped exec bits, and file/symlink and file/directory swaps.
@@ -357,8 +364,12 @@ func setupCRLFCheckout(t *testing.T, sbx *sandbox) {
 
 	setupBasic(t, sbx)
 
-	// Reset leaves a file alone when its stat matches the index, so the files that
-	// setupBasic wrote are removed first, and reset writes them under the setting.
+	sbx.write(t, "repo/"+crlfBigFile, strings.Repeat("line\n", 4096), perm644)
+	commitAll(t, sbx, "large text file")
+
+	// Reset leaves a file alone when its stat matches the index, so the files
+	// already in the worktree are removed first, and reset writes them under the
+	// setting.
 	entries, err := os.ReadDir(sbx.path("repo"))
 	if err != nil {
 		t.Fatal(err)
