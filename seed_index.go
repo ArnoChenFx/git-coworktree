@@ -1,5 +1,3 @@
-//go:build !windows
-
 package main
 
 import (
@@ -159,7 +157,7 @@ func (s *seeder) patchIndex(ctx context.Context, oid string, cfg seedConfig, clo
 		return skipped(err)
 	}
 
-	targets, entries := parsed.targets(cloned, s.umask)
+	targets, entries := parsed.targets(cloned, s.umask, cfg.convertsEOL())
 
 	dirs, err := newOpener(s.dst.dir)
 	if err != nil {
@@ -188,7 +186,7 @@ func (s *seeder) patchIndex(ctx context.Context, oid string, cfg seedConfig, clo
 // targets returns the files of cloned that the index has as plain regular files,
 // in the index's order, and the number of each one's entry. Each gets the
 // permission bits that checkout creates its file with under umask.
-func (ix *index) targets(cloned []string, umask os.FileMode) ([]verifyTarget, []int) {
+func (ix *index) targets(cloned []string, umask os.FileMode, skipHash bool) ([]verifyTarget, []int) {
 	want := make(map[string]struct{}, len(cloned))
 	for _, rel := range cloned {
 		want[rel] = struct{}{}
@@ -201,7 +199,7 @@ func (ix *index) targets(cloned []string, umask os.FileMode) ([]verifyTarget, []
 		if _, ok := want[string(e.name)]; ok && e.patchable() {
 			// Checkout decides by the owner's exec bit.
 			perm := checkoutPerm(e.mode&0o100 != 0) &^ umask
-			targets = append(targets, verifyTarget{path: string(e.name), oid: e.oid, perm: perm})
+			targets = append(targets, verifyTarget{path: string(e.name), oid: e.oid, perm: perm, skipHash: skipHash})
 			entries = append(entries, i)
 		}
 	}

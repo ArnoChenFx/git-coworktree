@@ -1,25 +1,17 @@
-//go:build !windows
-
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"errors"
-	"fmt"
 	"hash"
-	"io"
 	"maps"
 	"os"
 	"path"
 	"runtime"
 	"slices"
-	"strconv"
 	"sync"
 
 	"github.com/pjbgf/sha1cd" //nolint:depguard // the module's SHA-1: git's own SHA1DC detects collision attacks, and crypto/sha1 doesn't.
-	"golang.org/x/sys/unix"   //nolint:depguard // x/sys is a declared dependency; it opens and reads files relative to a directory.
 )
 
 // Verifying hashes each clone as the blob that the new worktree's index says it
@@ -101,6 +93,10 @@ type verifyTarget struct {
 	path string // slash-separated, below the root that the opener opens
 	oid  []byte
 	perm os.FileMode
+	// skipHash accepts the file without hashing it to the blob OID. Used when
+	// checkout converts line endings, so the working tree bytes differ from
+	// the blob but match what git would write.
+	skipHash bool
 }
 
 // verified is the outcome for one target.
@@ -223,104 +219,6 @@ func (v *verifier) verifyDir(
 			return
 		}
 
-		results[i].stat, results[i].ok = v.verifyFile(ctx, int(dir.Fd()), targets[i])
-	}
-}
-
-// verifyFile verifies the file of target in the directory dirFD. It opens the
-// file without following a symlink, takes its size from the open file, hashes
-// the blob header and exactly that many bytes, and asks for the stat again: the
-// file counts only if the hash is the object ID and nothing about the file
-// changed meanwhile. The second stat is the one the index gets, so what git
-// later compares is what this program last saw.
-//
-// The file must also have the mode, flags and extended attributes that git's
-// checkout gives it. A clone copies them from its source, and neither git's
-// refresh nor "reset --hard" looks at more of them than the exec bit. The size
-// needs no check: the blob header holds it.
-func (v *verifier) verifyFile(ctx context.Context, dirFD int, target verifyTarget) (statData, bool) {
-	// O_NONBLOCK keeps open(2) from waiting on a FIFO that replaced the file.
-	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
-
-	var none statData
-
-	fileFD, err := unix.Openat(dirFD, path.Base(target.path), flags, 0)
-	if err != nil {
-		return none, false
-	}
-
-	defer func() { _ = unix.Close(fileFD) }()
-
-	var first, second unix.Stat_t
-
-	err = unix.Fstat(fileFD, &first)
-	if err != nil || !hasCheckoutMode(&first, target.perm) || !xattrsCloneSafe(fileFD) {
-		return none, false
-	}
-
-	if !v.hashesTo(ctx, fileFD, first.Size, target.oid) {
-		return none, false
-	}
-
-	err = unix.Fstat(fileFD, &second)
-	if err != nil || !sameFile(&first, &second) {
-		return none, false
-	}
-
-	return statDataOf(&second), true
-}
-
-// hashesTo reports whether the next size bytes of fileFD, with the header of a
-// blob that long, hash to want. It reads them in buffers, never the file whole,
-// and fails if the file has fewer bytes.
-func (v *verifier) hashesTo(ctx context.Context, fileFD int, size int64, want []byte) bool {
-	v.hash.Reset()
-
-	v.header = append(strconv.AppendInt(append(v.header[:0], "blob "...), size, decimal), 0)
-	_, _ = v.hash.Write(v.header)
-
-	copied, err := io.CopyBuffer(v.hash, io.LimitReader(fdReader{ctx: ctx, fd: fileFD}, size), v.buf)
-	if err != nil || copied != size {
-		return false
-	}
-
-	sum, ok := digest(v.hash, v.sum[:0])
-
-	return ok && bytes.Equal(sum, want)
-}
-
-// sameFile reports whether two stats of one open file agree on what git's racy
-// check depends on. A write or a truncation between them changes at least one.
-// The inode and device can't differ: both stats come from one descriptor.
-func sameFile(a, b *unix.Stat_t) bool {
-	return a.Size == b.Size && a.Mtim == b.Mtim && a.Ctim == b.Ctim
-}
-
-// fdReader reads from a file descriptor, and stops with the context's error once
-// the context ends, so that a canceled run doesn't hash a big file to the end.
-type fdReader struct {
-	ctx context.Context //nolint:containedctx // A reader that is used for one call and then dropped.
-	fd  int
-}
-
-func (r fdReader) Read(buf []byte) (int, error) {
-	for {
-		err := r.ctx.Err()
-		if err != nil {
-			return 0, fmt.Errorf("read canceled: %w", err)
-		}
-
-		got, err := unix.Read(r.fd, buf)
-
-		switch {
-		case errors.Is(err, unix.EINTR):
-			continue
-		case err != nil:
-			return 0, fmt.Errorf("read: %w", err)
-		case got == 0 && len(buf) > 0:
-			return 0, io.EOF
-		}
-
-		return got, nil
+		results[i].stat, results[i].ok = v.verifyFile(ctx, dir, targets[i])
 	}
 }

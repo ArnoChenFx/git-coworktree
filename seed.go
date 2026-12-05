@@ -1,5 +1,3 @@
-//go:build !windows
-
 package main
 
 import (
@@ -62,7 +60,7 @@ var (
 // source's index, and whose clone seeding may keep.
 type seedFile struct {
 	path string // slash-separated, relative to the worktree root
-	size int64  // size of the blob
+	size int64  // size of the blob, or -1 when line-ending conversion applies
 	exec bool
 }
 
@@ -258,6 +256,12 @@ func (s *seeder) seed(ctx context.Context, oid string) ([]string, error) {
 		return nil, err
 	}
 
+	if cfg.convertsEOL() {
+		for i := range files {
+			files[i].size = -1
+		}
+	}
+
 	return s.cloneAndRecord(ctx, oid, cfg, files)
 }
 
@@ -366,10 +370,19 @@ type seedConfig struct {
 }
 
 // seeds reports whether seeding applies. A sparse checkout would make "reset
-// --hard" delete clones outside the patterns (unpack-trees.c:565-578). Where
-// checkout converts to CRLF, a clone of the source's LF file would differ.
+// --hard" delete clones outside the patterns (unpack-trees.c:565-578).
+// Line-ending conversion (core.autocrlf=true / core.eol=crlf) is allowed:
+// the source worktree already holds the converted bytes checkout would write,
+// so clones of clean source files are correct; verification then skips the
+// blob-OID hash and records working-tree stats instead.
 func (c seedConfig) seeds() bool {
-	return !c.sparse && lfOutput(c.autocrlf, c.eol)
+	return !c.sparse
+}
+
+// convertsEOL reports whether checkout rewrites line endings for ordinary text
+// files.
+func (c seedConfig) convertsEOL() bool {
+	return !lfOutput(c.autocrlf, c.eol)
 }
 
 // readSeedConfig reads the configuration of the new worktree, which includes the
